@@ -1,136 +1,206 @@
-diff --git a/crates/group/src/group.rs b/crates/group/src/group.rs
-index 4b9efbc..6acaa17 100644
---- a/crates/group/src/group.rs
-+++ b/crates/group/src/group.rs
-@@ -126,6 +126,59 @@ struct FailState {
-     checking: bool,
+diff --git a/crates/config/src/group.rs b/crates/config/src/group.rs
+index 83f053262bb209651826cf8150b5a592b1c3243b..0bbe54a09e32cfa9eb88678e256bf2367591decc 100644
+--- a/crates/config/src/group.rs
++++ b/crates/config/src/group.rs
+@@ -87,6 +87,7 @@ pub struct GroupDef {
+     pub exclude_filter: String,
+     pub exclude_type: String,
+     pub expected_status: String,
++    pub pair_guard: bool,
+     pub include_all: bool,
+     pub include_all_proxies: bool,
+     pub include_all_providers: bool,
+@@ -224,6 +225,7 @@ pub fn parse_with_filter(map: &Map) -> Result<(GroupDef, Option<CompiledFilter>)
+         exclude_filter: f.string("exclude-filter").map_err(decode)?,
+         exclude_type: f.string("exclude-type").map_err(decode)?,
+         expected_status: f.string("expected-status").map_err(decode)?,
++        pair_guard: f.boolean("concord-pair-guard").map_err(decode)?,
+         include_all,
+         include_all_proxies: include_all || f.boolean("include-all-proxies").map_err(decode)?,
+         include_all_providers: include_all || f.boolean("include-all-providers").map_err(decode)?,
+@@ -244,6 +246,17 @@ pub fn parse_with_filter(map: &Map) -> Result<(GroupDef, Option<CompiledFilter>)
+         }
+         other => return Err(ConfigError::new(format!("unsupported type: {other}"))),
+     };
++    if def.pair_guard
++        && !(def.kind == GroupKind::Fallback
++            && matches!(def.proxies.as_slice(), [a, b] if a != b)
++            && def.use_providers.is_empty()
++            && !def.include_all_proxies
++            && !def.include_all_providers)
++    {
++        return Err(ConfigError::new(format!(
++            "{name}: concord-pair-guard requires a fallback with two distinct, explicit proxies and no providers"
++        )));
++    }
+     match def.kind {
+         GroupKind::UrlTest => {
+             def.tolerance = u16::try_from(f.u32("tolerance")?).unwrap_or(u16::MAX);
+diff --git a/crates/config/src/keys.rs b/crates/config/src/keys.rs
+index 50a21cadb51f77094d9f80c1ac223295cfac6d1d..6d9c8ce5952eeb862615a124581518309c7c68c4 100644
+--- a/crates/config/src/keys.rs
++++ b/crates/config/src/keys.rs
+@@ -105,6 +105,7 @@ pub const GROUP_T0: &[&str] = &[
+     "exclude-filter",
+     "exclude-type",
+     "expected-status",
++    "concord-pair-guard",
+     "include-all",
+     "include-all-proxies",
+     "include-all-providers",
+diff --git a/crates/config/tests/tiers.rs b/crates/config/tests/tiers.rs
+index 0f05a3307496e56c6ed73672bdc71065ef443b04..b6ee61621377675c5c5f5d855831629caeb18f88 100644
+--- a/crates/config/tests/tiers.rs
++++ b/crates/config/tests/tiers.rs
+@@ -546,6 +546,24 @@ fn group_health_keys_have_applied_tiers_and_change_typed_definitions() {
+     }
  }
- 
-+pub(crate) const GUARDED_PAIR: &str = "AI-Guard";
-+
-+#[derive(Default)]
-+struct PairGuard {
-+    epoch: u64,
-+    last: Option<Instant>,
-+    backup_since: Option<Instant>,
-+    failures: u8,
-+    recovered: u8,
-+}
-+
-+impl PairGuard {
-+    fn observe(&mut self, epoch: u64, primary: bool, backup: bool) -> bool {
-+        let now = Instant::now();
-+        if self.epoch != epoch
-+            || self.last.is_some_and(|at| now.duration_since(at) > Duration::from_secs(30))
-+        {
-+            self.epoch = epoch;
-+            self.last = None;
-+            self.failures = 0;
-+            self.recovered = 0;
-+        }
-+        let on_backup = self.backup_since.is_some();
-+        let current_ok = if on_backup { backup } else { primary };
-+        let alternative_ok = if on_backup { primary } else { backup };
-+        if current_ok {
-+            self.failures = 0;
-+        }
-+        if !primary {
-+            self.recovered = 0;
-+        }
-+        if self.last.is_some_and(|at| now.duration_since(at) < Duration::from_secs(5)) {
-+            return false;
-+        }
-+        self.last = Some(now);
-+        if !current_ok {
-+            self.failures = self.failures.saturating_add(1);
-+        }
-+        if primary {
-+            self.recovered = self.recovered.saturating_add(1);
-+        }
-+        let stable = self.recovered >= 6
-+            && self.backup_since.is_some_and(|at| now.duration_since(at) >= Duration::from_secs(120));
-+        if stable || (self.failures >= 3 && alternative_ok) {
-+            self.backup_since = (!on_backup).then_some(now);
-+            self.failures = 0;
-+            self.recovered = 0;
-+            return true;
-+        }
-+        false
+
++#[test]
++fn guarded_pair_is_an_explicit_group_tier() {
++    let yaml = |enabled| {
++        format!(
++            "proxies: [{{name: a, type: direct}}]\nproxy-groups: [{{name: g, type: fallback, proxies: [a, DIRECT], concord-pair-guard: {enabled}}}]"
++        )
++    };
++    assert_eq!(
++        concord_config::keys::GROUP.of("concord-pair-guard"),
++        Some(Tier::T0)
++    );
++    for enabled in [false, true] {
++        let applied = load_str(&yaml(enabled), &LoadOptions::default()).unwrap();
++        assert_eq!(applied.groups[0].pair_guard, enabled);
++        assert!(applied.warnings().is_empty());
 +    }
 +}
 +
- pub struct Group {
-     parts: GroupParts,
-     members: ArcSwap<Members>,
-@@ -137,6 +190,7 @@ pub struct Group {
+ #[test]
+ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
+     let text = |options: &str| {
+diff --git a/crates/group/src/check.rs b/crates/group/src/check.rs
+index c787f96644646ab3bb2ede6538c4d406f8fa75f5..5ff817ddf177d1b24b9e7d798f9d68756c13479e 100644
+--- a/crates/group/src/check.rs
++++ b/crates/group/src/check.rs
+@@ -38,6 +38,7 @@ impl PlanRow {
+
+ pub(crate) enum Source {
+     Static {
++        guarded_group: Option<Arc<str>>,
+         /// Shared with the group's members when the two list the same nodes.
+         nodes: Arc<[Node]>,
+         /// The identities of `nodes`, in order of value.
+@@ -55,10 +56,11 @@ fn identity(node: &Node) -> usize {
+ }
+
+ impl Source {
+-    pub(crate) fn static_nodes(nodes: Vec<Node>) -> Self {
++    pub(crate) fn static_nodes(nodes: Vec<Node>, guarded_group: Option<Arc<str>>) -> Self {
+         let mut own: Box<[usize]> = nodes.iter().map(identity).collect();
+         own.sort_unstable();
+         Source::Static {
++            guarded_group,
+             nodes: nodes.into(),
+             own,
+         }
+@@ -67,6 +69,7 @@ impl Source {
+
+ #[derive(Default)]
+ struct Memo {
++    sequence: u64,
+     version: u32,
+     network: u64,
+     at: Option<Instant>,
+@@ -250,6 +253,13 @@ impl Check {
+         }
+     }
+
++    pub(crate) fn guarded_group(&self) -> Option<&str> {
++        match &self.source {
++            Source::Static { guarded_group, .. } => guarded_group.as_deref(),
++            Source::Provider(_) => None,
++        }
++    }
++
+     /// Whether this schedule tests `node` itself, not merely one of its name.
+     pub(crate) fn covers(&self, node: &Node) -> bool {
+         match (&self.source, node) {
+@@ -290,7 +300,8 @@ impl Check {
+                 });
+                 if !fresh {
+                     let (version, nodes) = self.nodes();
+-                    memo.network = owner.run_round(self, version, nodes).await;
++                    memo.sequence += 1;
++                    memo.network = owner.run_round(self, memo.sequence, version, nodes).await;
+                     memo.version = version;
+                     memo.at = Some(Instant::now());
+                 }
+@@ -349,7 +360,7 @@ mod tests {
+                 lazy: true,
+                 expected: StatusRanges::default(),
+             },
+-            Source::static_nodes(Vec::new()),
++            Source::static_nodes(Vec::new(), None),
+         )
+     }
+
+@@ -373,7 +384,8 @@ mod tests {
+         let mut nodes: Vec<Node> = (0..64).map(|at| leaf(&at.to_string())).collect();
+         nodes.sort_by_key(|node| std::cmp::Reverse(identity(node)));
+         let mut check = test_check();
+-        Arc::get_mut(&mut check).expect("just made").source = Source::static_nodes(nodes.clone());
++        Arc::get_mut(&mut check).expect("just made").source =
++            Source::static_nodes(nodes.clone(), None);
+         for node in &nodes {
+             assert!(check.covers(node), "{}", node.name());
+         }
+diff --git a/crates/group/src/group.rs b/crates/group/src/group.rs
+index 4b9efbcafdeae9d8712768b9225f40532a143b59..97d983098549cc5d52f8a6a2831cf072077fb9df 100644
+--- a/crates/group/src/group.rs
++++ b/crates/group/src/group.rs
+@@ -1,5 +1,8 @@
++mod pair_guard;
+ mod published;
+
++use pair_guard::PairGuard;
++
+ use std::borrow::Cow;
+ use std::collections::HashSet;
+ use std::io;
+@@ -137,6 +140,7 @@ pub struct Group {
      fast: Mutex<FastState>,
      fail: Mutex<FailState>,
      smart: Option<Owner>,
 +    pair: Option<Mutex<PairGuard>>,
      only_direct: bool,
  }
- 
-@@ -155,6 +209,7 @@ impl Group {
+
+@@ -155,6 +159,11 @@ impl Group {
              members: ArcSwap::from_pointee(Members::empty(parts.uses.len())),
              next_members_id: AtomicU64::new(1),
              health_watch: HealthWatch::new(),
-+            pair: None,
++            pair: parts
++                .own_check
++                .as_ref()
++                .and_then(|check| check.guarded_group())
++                .map(|_| Mutex::default()),
              parts,
              rebuild: Mutex::default(),
              health: NodeHealth::default(),
-@@ -166,6 +221,14 @@ impl Group {
-         let members = Arc::new(group.compute());
-         group.only_direct =
-             group.parts.uses.is_empty() && members.only_direct(&group.parts.empty_fallback);
-+        if group.name().as_ref() == GUARDED_PAIR
-+            && matches!(group.policy(), Policy::Fallback)
-+            && group.parts.uses.is_empty()
-+            && group.parts.interval > Duration::ZERO
-+            && matches!(members.nodes(), [Node::Leaf(_), Node::Leaf(_)])
-+        {
-+            group.pair = Some(Mutex::default());
-+        }
-         group.members.store(members);
-         if group.parts.uses.is_empty() {
-             // `is_current` follows provider versions alone; another reason to recompute needs `own`.
-@@ -271,6 +334,31 @@ impl Group {
-         self.parts.test_timeout
-     }
- 
-+    pub(crate) fn observe_pair(
-+        &self,
-+        check: &Check,
-+        url: &TestUrl,
-+        results: &[(&Node, bool)],
-+        epoch: u64,
-+    ) {
-+        let Some(pair) = &self.pair else { return };
-+        if url != self.url()
-+            || !self.own_check().is_some_and(|own| std::ptr::eq(own.as_ref(), check))
-+        {
-+            return;
-+        }
-+        let members = self.members();
-+        let [first, second] = members.nodes() else { return };
-+        let answer = |node: &Node| results.iter().find(|(n, _)| n.same(node)).map(|(_, ok)| *ok);
-+        let (Some(primary), Some(backup)) = (answer(first), answer(second)) else { return };
-+        let moved = self.parts.shared.network.publish_on(epoch, || {
-+            lock(pair).observe(epoch, primary, backup)
-+        });
-+        if moved == Some(true) {
-+            self.parts.shared.route.moved();
-+        }
-+    }
-+
-     pub(crate) fn own_check(&self) -> Option<&Arc<Check>> {
-         self.parts.own_check.as_ref()
-     }
-@@ -589,6 +677,14 @@ impl Group {
+@@ -579,7 +588,7 @@ impl Group {
+                 if let Some(pin) = self.parts.shared.selections.get(&self.parts.name)
+                     && let Some(node) = members.find(&pin)
+                 {
+-                    if node.health().alive_for(url) {
++                    if self.is_guarded_pair() || node.health().alive_for(url) {
+                         return Pick::Node(node.clone());
+                     }
+                     let selections = &self.parts.shared.selections;
+@@ -589,6 +598,14 @@ impl Group {
                          self.parts.shared.route.moved();
                      }
                  }
 +                if let (Some(pair), [primary, backup]) = (&self.pair, nodes) {
-+                    let chosen = if lock(pair).backup_since.is_some() {
++                    let chosen = if lock(pair).on_backup() {
 +                        backup
 +                    } else {
 +                        primary
@@ -140,18 +210,279 @@ index 4b9efbc..6acaa17 100644
                  let node = nodes
                      .iter()
                      .find(|node| node.health().alive_for(url))
+diff --git a/crates/group/src/group/pair_guard.rs b/crates/group/src/group/pair_guard.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..566503b1dffbc65b0901e9575b6fff4f85aa70f4
+--- /dev/null
++++ b/crates/group/src/group/pair_guard.rs
+@@ -0,0 +1,128 @@
++use super::*;
++
++#[derive(Default)]
++pub(super) struct PairGuard {
++    last_round: u64,
++    backup_since: Option<Instant>,
++    failures: u8,
++    recovered: u8,
++}
++
++impl PairGuard {
++    pub(super) fn on_backup(&self) -> bool {
++        self.backup_since.is_some()
++    }
++
++    fn observe(&mut self, sequence: u64, primary: bool, backup: bool) -> bool {
++        if sequence <= self.last_round {
++            return false;
++        }
++        self.last_round = sequence;
++        let on_backup = self.on_backup();
++        let (current, alternate) = if on_backup {
++            (backup, primary)
++        } else {
++            (primary, backup)
++        };
++        self.failures = if current {
++            0
++        } else {
++            self.failures.saturating_add(1)
++        };
++        self.recovered = if on_backup && primary {
++            self.recovered.saturating_add(1)
++        } else {
++            0
++        };
++        let now = Instant::now();
++        let recovered = self.recovered >= 6
++            && self
++                .backup_since
++                .is_some_and(|start| now.duration_since(start) >= Duration::from_secs(120));
++        if recovered || (self.failures >= 3 && alternate) {
++            self.backup_since = (!on_backup).then_some(now);
++            self.failures = 0;
++            self.recovered = 0;
++            return true;
++        }
++        false
++    }
++}
++
++impl Group {
++    pub(crate) fn is_guarded_pair(&self) -> bool {
++        self.pair.is_some()
++    }
++
++    pub(crate) fn has_testable_pair(&self) -> bool {
++        let members = self.members();
++        let [Node::Leaf(first), Node::Leaf(second)] = members.nodes() else {
++            return false;
++        };
++        first.name() != second.name()
++            && [first, second].iter().all(|leaf| {
++                !matches!(
++                    leaf.info().kind,
++                    OutboundKind::Reject
++                        | OutboundKind::RejectDrop
++                        | OutboundKind::Pass
++                        | OutboundKind::PassRule
++                        | OutboundKind::Rematch
++                        | OutboundKind::Dns
++                )
++            })
++    }
++
++    /// Called while advancing the network epoch, before new results can be published.
++    pub(crate) fn reset_pair_network(&self) {
++        if let Some(pair) = &self.pair {
++            let mut state = lock(pair);
++            state.failures = 0;
++            state.recovered = 0;
++            state.backup_since = state.on_backup().then(Instant::now);
++        }
++    }
++
++    pub(crate) fn observe_pair(
++        &self,
++        check: &Check,
++        url: &TestUrl,
++        results: &[(&Node, bool)],
++        epoch: u64,
++        sequence: u64,
++    ) {
++        let Some(pair) = &self.pair else { return };
++        if url != self.url()
++            || !self
++                .own_check()
++                .is_some_and(|own| std::ptr::eq(own.as_ref(), check))
++        {
++            return;
++        }
++        let members = self.members();
++        let [primary, backup] = members.nodes() else {
++            return;
++        };
++        let [(a, a_ok), (b, b_ok)] = results else {
++            return;
++        };
++        let answers = if a.same(primary) && b.same(backup) {
++            (*a_ok, *b_ok)
++        } else if b.same(primary) && a.same(backup) {
++            (*b_ok, *a_ok)
++        } else {
++            return;
++        };
++        let moved = self
++            .parts
++            .shared
++            .network
++            .publish_on(epoch, || lock(pair).observe(sequence, answers.0, answers.1));
++        if moved == Some(true) {
++            self.health_watch().notify();
++            if let Some(owner) = self.shared().outbounds() {
++                owner.refresh_dirty_picks();
++            }
++        }
++    }
++}
+diff --git a/crates/group/src/outbounds/build.rs b/crates/group/src/outbounds/build.rs
+index 9665f6c6ea82ab1a8a52ee739e200d76d08094cf..c0d90a50bf9b3de94272f0fc5b806118994ef8c1 100644
+--- a/crates/group/src/outbounds/build.rs
++++ b/crates/group/src/outbounds/build.rs
+@@ -179,6 +179,7 @@ impl Builder<'_> {
+     fn build_group(&mut self, def: &GroupDef) -> Result<Arc<Group>, GroupError> {
+         let own = self.own_members(def)?;
+         let uses = self.resolve_providers(def)?;
++        let name: Arc<str> = Arc::from(def.name.as_str());
+
+         let shared = self.shared.clone();
+         let url = def
+@@ -210,7 +211,7 @@ impl Builder<'_> {
+                     lazy: def.lazy,
+                     expected: expected.clone(),
+                 },
+-                Source::static_nodes(nodes),
++                Source::static_nodes(nodes, def.pair_guard.then(|| name.clone())),
+             ))
+         };
+         if let Some(explicit_url) = &def.url {
+@@ -227,8 +228,8 @@ impl Builder<'_> {
+             }
+         }
+
+-        Ok(Group::new(GroupParts {
+-            name: Arc::from(def.name.as_str()),
++        let group = Group::new(GroupParts {
++            name,
+             policy,
+             url,
+             expected_text: def.expected_status.clone(),
+@@ -265,7 +266,14 @@ impl Builder<'_> {
+             },
+             interval: Duration::from_secs(u64::from(def.interval)),
+             shared,
+-        }))
++        });
++        if def.pair_guard && !group.has_testable_pair() {
++            return Err(ConfigError::new(format!(
++                "{}: concord-pair-guard requires two available, testable leaf proxies after filtering",
++                def.name
++            )).into());
++        }
++        Ok(group)
+     }
+ }
+
+diff --git a/crates/group/src/outbounds/select.rs b/crates/group/src/outbounds/select.rs
+index 8686a8f0e689e07f3d77404295add5dae35deff4..d460e155564576c6fe1d3039eaaed07f64c5c7ae 100644
+--- a/crates/group/src/outbounds/select.rs
++++ b/crates/group/src/outbounds/select.rs
+@@ -114,6 +114,7 @@ impl Outbounds {
+             }
+         } else {
+             if matches!(target.policy(), Policy::Fallback)
++                && !target.is_guarded_pair()
+                 && target
+                     .members()
+                     .find(&proxy)
+diff --git a/crates/group/src/outbounds/smart.rs b/crates/group/src/outbounds/smart.rs
+index af3a415ab4824c96813bdcb11c988ae6bb1ec924..6a90e52c1c0606defc7730d14d657ab5053dccb1 100644
+--- a/crates/group/src/outbounds/smart.rs
++++ b/crates/group/src/outbounds/smart.rs
+@@ -188,7 +188,10 @@ impl Outbounds {
+         let resets: Vec<_> = self.shared.network.advance(|| {
+             self.groups
+                 .iter()
+-                .filter_map(|group| Some((group, group.smart()?.state().reset_network(now))))
++                .filter_map(|group| {
++                    group.reset_pair_network();
++                    Some((group, group.smart()?.state().reset_network(now)))
++                })
+                 .collect()
+         });
+         for (group, actions) in resets {
+diff --git a/crates/group/src/smart/mod.rs b/crates/group/src/smart/mod.rs
+index 17662dcb910f9fadf7e14a392ab663c938ac72c1..a926860f60b728f781a0388d262abb78182c2a37 100644
+--- a/crates/group/src/smart/mod.rs
++++ b/crates/group/src/smart/mod.rs
+@@ -39,7 +39,7 @@ pub use flow::{FlowEnd, FlowTap};
+ #[cfg(test)]
+ pub(crate) use node::take_exp2_calls;
+ pub use owner::SmartFlow;
+-pub(crate) use owner::{CandidateView, Owner, answered, run};
++pub(crate) use owner::{CandidateView, Owner, run};
+ #[cfg(test)]
+ pub(crate) use owner::{set_candidates_mid_scan, take_table_builds};
+ use select::Row;
+diff --git a/crates/group/src/smart/owner.rs b/crates/group/src/smart/owner.rs
+index 4e1284018a36194fdd3faf2d35944596584c9296..06ea62ad60b675cd8bc085e610b075812d67c6c3 100644
+--- a/crates/group/src/smart/owner.rs
++++ b/crates/group/src/smart/owner.rs
+@@ -10,7 +10,7 @@ use futures_util::future::{Either, join_all, select};
+ use super::latency::ranked_delay;
+ use super::{Actions, Arbitrate, DEFAULT_HALF_LIFE, FlowEnd, FlowTap, Settings, SmartState, Stamp};
+ use crate::group::{Emptiness, Group, Members, Touch};
+-use crate::health::{Delays, History, Outcome};
++use crate::health::{Delays, History};
+ use crate::node::Node;
+ use crate::outbounds::Outbounds;
+
+@@ -273,14 +273,9 @@ impl Owner {
+     }
+ }
+
+-/// Whether a test of `node` got an answer the group counts as one.
+-pub(crate) fn answered(node: &Node, url: &crate::TestUrl, outcome: Outcome) -> bool {
+-    matches!(outcome, Outcome::Millis(_)) && node.health().alive_for(url)
+-}
+-
+ /// `None` when the network changed under the test.
+ async fn probe(group: &Group, outbounds: &Outbounds, node: &Node) -> Option<bool> {
+-    let outcome = outbounds
++    let answer = outbounds
+         .url_test_node(
+             node,
+             group.url(),
+@@ -289,7 +284,7 @@ async fn probe(group: &Group, outbounds: &Outbounds, node: &Node) -> Option<bool
+             History::Configured,
+         )
+         .await?;
+-    Some(answered(node, group.url(), outcome))
++    Some(answer.matched)
+ }
+
+ /// Carries out what the state asked for. A group whose `Outbounds` is gone does nothing.
 diff --git a/crates/group/src/tests/groups.rs b/crates/group/src/tests/groups.rs
-index e8b61a9..be671ba 100644
+index e8b61a956a9348edb5b817e564c944f745cbdacb..a91e851299cf68e2be4ff79598eb6ef5445229e0 100644
 --- a/crates/group/src/tests/groups.rs
 +++ b/crates/group/src/tests/groups.rs
 @@ -134,6 +134,43 @@ async fn a_fallback_takes_the_first_alive_member() {
      assert_eq!(rig.leaf("f"), "c");
  }
- 
+
 +#[tokio::test(start_paused = true)]
 +async fn guarded_pair_uses_complete_rounds_and_holds_the_backup() {
 +    let rig = Rig::new(&config(&format!(
-+        "  - {{name: AI-Guard, type: fallback, proxies: [a, b], url: '{TEST_URL}', interval: 10, lazy: false}}\n"
++        "  - {{name: AI-Guard, type: fallback, proxies: [a, b], concord-pair-guard: true, url: '{TEST_URL}', interval: 10, lazy: false}}\n"
 +    )));
 +    let group = rig.out.group("AI-Guard").unwrap();
 +    let check = group.own_check().unwrap();
@@ -188,17 +519,496 @@ index e8b61a9..be671ba 100644
  #[tokio::test]
  async fn a_pinned_fallback_member_is_dropped_once_it_dies() {
      let rig = Rig::new(&config(&format!(
+diff --git a/crates/group/src/tests/guarded_pair.rs b/crates/group/src/tests/guarded_pair.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..67ac1c152e5032fc3a5a1d2571d6d8fa3e250a13
+--- /dev/null
++++ b/crates/group/src/tests/guarded_pair.rs
+@@ -0,0 +1,293 @@
++use super::*;
++use crate::health::StatusRanges;
++use crate::{DelayTarget, DelayTest};
++use tokio_util::sync::CancellationToken;
++
++fn config(groups: &str) -> String {
++    format!(
++        "proxies: [{{name: a, type: direct}}, {{name: b, type: direct}}]\nproxy-groups:\n{groups}"
++    )
++}
++
++fn row(name: &str, options: &str) -> String {
++    format!("  - {{name: {name}, type: fallback, proxies: [a, b], url: '{TEST_URL}', {options}}}\n")
++}
++
++fn rig() -> Rig {
++    Rig::new(&config(&row("AI-Guard", "concord-pair-guard: true")))
++}
++
++fn set_health(rig: &Rig, primary: bool, backup: bool) {
++    rig.book.get("a").fail.store(!primary, Ordering::SeqCst);
++    rig.book.get("b").fail.store(!backup, Ordering::SeqCst);
++}
++
++async fn check(rig: &Rig, name: &str) {
++    rig.out
++        .group(name)
++        .unwrap()
++        .own_check()
++        .unwrap()
++        .check(&rig.out)
++        .await;
++}
++
++async fn round(rig: &Rig, seconds: u64) -> String {
++    tokio::time::advance(Duration::from_secs(seconds)).await;
++    check(rig, "AI-Guard").await;
++    rig.leaf("AI-Guard")
++}
++
++#[tokio::test(start_paused = true)]
++async fn guarded_pair_scheduler_at_short_long_and_default_intervals() {
++    for interval in [Some(10), Some(30), Some(31), Some(60), Some(300), None] {
++        let options = interval.map_or(String::new(), |n| format!(", interval: {n}"));
++        let rig = Rig::new(&config(&row(
++            "office",
++            &format!("concord-pair-guard: true, lazy: false{options}"),
++        )));
++        set_health(&rig, false, true);
++        let period = Duration::from_secs(interval.unwrap_or(300));
++        assert_eq!(
++            rig.out
++                .group("office")
++                .unwrap()
++                .own_check()
++                .unwrap()
++                .interval(),
++            period
++        );
++        let stop = CancellationToken::new();
++        rig.out
++            .start_background(stop.clone(), CancellationToken::new());
++        tokio::time::sleep(Duration::from_secs(1)).await;
++        for (count, expected) in [(1, "a"), (2, "a"), (3, "b")] {
++            if count > 1 {
++                tokio::time::sleep(period).await;
++            }
++            assert_eq!(
++                rig.book.get("a").connects.load(Ordering::SeqCst),
++                count,
++                "{interval:?}"
++            );
++            assert_eq!(rig.leaf("office"), expected, "{interval:?}, round {count}");
++        }
++        stop.cancel();
++    }
++}
++
++#[tokio::test(start_paused = true)]
++async fn guarded_pair_skips_sleeping_lazy_ticks_and_shares_concurrent_callers() {
++    let rig = rig();
++    set_health(&rig, false, true);
++    let group = rig.out.group("AI-Guard").unwrap();
++    let schedule = group.own_check().unwrap();
++    let stop = CancellationToken::new();
++    rig.out
++        .start_background(stop.clone(), CancellationToken::new());
++    tokio::time::sleep(Duration::from_secs(1)).await;
++    tokio::time::advance(Duration::from_secs(3600)).await;
++    tokio::time::sleep(Duration::from_millis(100)).await;
++    assert_eq!(rig.book.get("a").connects.load(Ordering::SeqCst), 1);
++    rig.book.get("b").set_delay(450);
++    tokio::join!(schedule.check(&rig.out), schedule.check(&rig.out));
++    schedule.check(&rig.out).await;
++    assert_eq!(rig.book.get("a").connects.load(Ordering::SeqCst), 2);
++    assert_eq!(rig.leaf("AI-Guard"), "a");
++    assert_eq!(round(&rig, 2).await, "b");
++    stop.cancel();
++}
++
++#[tokio::test(start_paused = true)]
++async fn guarded_pair_requires_six_consecutive_successes_even_after_long_dwell() {
++    let rig = rig();
++    set_health(&rig, false, true);
++    for expected in ["a", "a", "b"] {
++        assert_eq!(round(&rig, 60).await, expected);
++    }
++    set_health(&rig, false, false);
++    for _ in 0..7 {
++        assert_eq!(round(&rig, 31).await, "b");
++    }
++    set_health(&rig, true, true);
++    for delay in [29, 30, 31, 41, 3600] {
++        assert_eq!(round(&rig, delay).await, "b");
++    }
++    set_health(&rig, false, true);
++    assert_eq!(round(&rig, 60).await, "b");
++    set_health(&rig, true, true);
++    for expected in ["b", "b", "b", "b", "b", "a"] {
++        assert_eq!(round(&rig, 2).await, expected);
++    }
++}
++
++#[tokio::test(start_paused = true)]
++async fn guarded_pair_ignores_incomplete_duplicate_late_and_foreign_rounds() {
++    let rig = rig();
++    let group = rig.out.group("AI-Guard").unwrap();
++    let own = group.own_check().unwrap();
++    let epoch = rig.out.shared.network.current();
++    let (a, b) = (rig.out.node("a").unwrap(), rig.out.node("b").unwrap());
++    let failed = [(&a, false), (&b, true)];
++    let old = self::rig();
++    let foreign = old.out.group("AI-Guard").unwrap();
++    let observe = |sequence, results: &[(&crate::Node, bool)]| {
++        group.observe_pair(own, group.url(), results, epoch, sequence)
++    };
++    observe(2, &failed);
++    observe(2, &failed);
++    observe(1, &failed);
++    observe(3, &[(&a, false)]);
++    observe(4, &[(&a, false), (&a, false)]);
++    group.observe_pair(foreign.own_check().unwrap(), group.url(), &failed, epoch, 5);
++    group.observe_pair(own, &key("http://other.test/"), &failed, epoch, 6);
++    observe(7, &failed);
++    assert_eq!(rig.leaf("AI-Guard"), "a");
++    observe(8, &failed);
++    assert_eq!(rig.leaf("AI-Guard"), "b");
++}
++
++#[tokio::test(start_paused = true)]
++async fn guarded_pair_outstanding_round_cannot_cross_network_or_profile_replacement() {
++    let rig = rig();
++    set_health(&rig, false, true);
++    assert_eq!(round(&rig, 10).await, "a");
++    assert_eq!(round(&rig, 10).await, "a");
++    rig.book.get("b").set_delay(400);
++    tokio::time::advance(Duration::from_secs(10)).await;
++    let previous = rig.out.clone();
++    let old = tokio::spawn(async move {
++        let group = previous.group("AI-Guard").unwrap();
++        group.own_check().unwrap().check(&previous).await;
++    });
++    tokio::time::sleep(Duration::from_millis(50)).await;
++    assert_eq!(rig.book.get("b").connects.load(Ordering::SeqCst), 3);
++    rig.out.network_changed();
++    let reloaded = Rig::with(
++        &profile(&config(&row("AI-Guard", "concord-pair-guard: true"))),
++        rig.store.clone(),
++        Some(&rig),
++    );
++    old.await.unwrap();
++    assert_eq!(rig.leaf("AI-Guard"), "a");
++    for expected in ["a", "a", "b"] {
++        assert_eq!(round(&rig, 2).await, expected);
++        assert_eq!(reloaded.leaf("AI-Guard"), "a");
++    }
++    for expected in ["a", "a", "b"] {
++        assert_eq!(round(&reloaded, 2).await, expected);
++    }
++}
++
++#[tokio::test(start_paused = true)]
++async fn guarded_pair_manual_pin_wins_until_unpinned_including_when_dead() {
++    let rig = rig();
++    rig.out.select("AI-Guard", "a").await.unwrap();
++    set_health(&rig, false, true);
++    for _ in 0..3 {
++        assert_eq!(round(&rig, 60).await, "a");
++        assert_eq!(rig.out.selection("AI-Guard"), "a");
++    }
++    rig.out.select("AI-Guard", "").await.unwrap();
++    assert_eq!(rig.leaf("AI-Guard"), "b");
++    rig.out.select("AI-Guard", "a").await.unwrap();
++    assert_eq!(rig.leaf("AI-Guard"), "a");
++    rig.out.select("AI-Guard", "").await.unwrap();
++    assert_eq!(rig.leaf("AI-Guard"), "b");
++}
++
++#[tokio::test(start_paused = true)]
++async fn guarded_pair_absent_and_false_keep_ordinary_fallback_for_legacy_name() {
++    for options in ["lazy: false", "concord-pair-guard: false"] {
++        let rig = Rig::new(&config(&row("AI-Guard", options)));
++        set_health(&rig, false, true);
++        assert_eq!(round(&rig, 10).await, "b");
++        set_health(&rig, true, true);
++        assert_eq!(round(&rig, 10).await, "a");
++    }
++}
++
++#[test]
++fn guarded_pair_rejects_invalid_members_and_dynamic_sources() {
++    for fields in [
++        "type: select, proxies: [a, b]",
++        "type: fallback, proxies: [a]",
++        "type: fallback, proxies: [a, b, DIRECT]",
++        "type: fallback, proxies: [b, b]",
++        "type: fallback, proxies: [a, b], include-all: true",
++        "type: fallback, proxies: [a, b], use: [p]",
++        "type: fallback, proxies: [a, inner]",
++        "type: fallback, proxies: [a, REJECT]",
++        "type: fallback, proxies: [a, b], exclude-filter: ^a$",
++    ] {
++        let yaml = config(&format!(
++            "  - {{name: inner, type: select, proxies: [b]}}\n  - {{name: g, concord-pair-guard: true, {fields}}}\n"
++        ));
++        let error = match load_str(&yaml, &LoadOptions::default()) {
++            Err(e) => e.to_string(),
++            Ok(profile) => Rig::try_with(&profile, Arc::new(SelectionStore::new()), None)
++                .err()
++                .expect("invalid pair")
++                .to_string(),
++        };
++        assert!(error.contains("concord-pair-guard"), "{fields}: {error}");
++    }
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
++async fn guarded_pair_concurrent_shared_url_keeps_its_own_status_match() {
++    let rig = Rig::new(&config(&row(
++        "AI-Guard",
++        "concord-pair-guard: true, expected-status: '204'",
++    )));
++    rig.book.get("a").status.store(500, Ordering::SeqCst);
++    for _ in 0..2 {
++        check(&rig, "AI-Guard").await;
++        assert_eq!(rig.leaf("AI-Guard"), "a");
++        tokio::time::sleep(Duration::from_millis(5100)).await;
++    }
++
++    // Overwrite a's URL history between the scheduled probe recording its 204 mismatch
++    // and returning to the round. Both writes come from real HTTP probes.
++    let a_delay = |event: &CoreEvent| matches!(event, CoreEvent::Delay(delay) if delay.name == "a");
++    let manual_start = Arc::new(tokio::sync::Notify::new());
++    let (overwritten, ready) = std::sync::mpsc::channel();
++    let enqueued = AtomicUsize::new(0);
++    rig.events.on_enqueue(move |event| {
++        if a_delay(event) && enqueued.fetch_add(1, Ordering::SeqCst) == 1 {
++            overwritten.send(()).unwrap();
++        }
++    });
++    let waiting = manual_start.clone();
++    let first = AtomicBool::new(true);
++    rig.events.on_publish(move |event| {
++        if a_delay(event) && first.swap(false, Ordering::SeqCst) {
++            waiting.notify_one();
++            ready
++                .recv_timeout(Duration::from_secs(10))
++                .expect("concurrent result recorded");
++        }
++    });
++    let out = rig.out.clone();
++    let manual = tokio::spawn(async move {
++        manual_start.notified().await;
++        DelayTest::new(
++            Some(out),
++            key(TEST_URL),
++            StatusRanges::parse("500").unwrap(),
++            Duration::from_secs(5),
++        )
++        .run(&DelayTarget::Direct, "a")
++        .await
++    });
++    check(&rig, "AI-Guard").await;
++    assert!(manual.await.unwrap().value > 0);
++    assert!(
++        rig.out
++            .node("a")
++            .unwrap()
++            .health()
++            .alive_for(&key(TEST_URL))
++    );
++    assert_eq!(rig.leaf("AI-Guard"), "b");
++}
+diff --git a/crates/group/src/tests/mod.rs b/crates/group/src/tests/mod.rs
+index 68aef6ee519c86d1b202f8730f9cf26e0c9d1aa7..5c13c8f54466970b6627950e847647ec3d790752 100644
+--- a/crates/group/src/tests/mod.rs
++++ b/crates/group/src/tests/mod.rs
+@@ -4,6 +4,7 @@ mod delays;
+ mod dialing;
+ mod etag;
+ mod groups;
++mod guarded_pair;
+ mod providers;
+ mod public_suffix;
+ mod selection_alg;
 diff --git a/crates/group/src/urltest.rs b/crates/group/src/urltest.rs
-index 946b9b9..53e8f6b 100644
+index 946b9b987c235286217071c5581615da846a0cb5..24a6ceaf4f28c02e35bfc1fe87752ae108ea861d 100644
 --- a/crates/group/src/urltest.rs
 +++ b/crates/group/src/urltest.rs
-@@ -293,6 +293,9 @@ impl Outbounds {
+@@ -16,7 +16,6 @@ use crate::group::Touch;
+ use crate::health::{History, Outcome, ProbeResult, StatusRanges};
+ use crate::node::Node;
+ use crate::outbounds::{Outbounds, Resolved, dummy_flow};
+-use crate::smart::answered;
+
+ const ROUND_CONCURRENCY: usize = 10;
+ const HEAD_LIMIT: usize = 10 << 20;
+@@ -46,6 +45,11 @@ pub struct DelayTest {
+     timeout: Duration,
+ }
+
++pub(crate) struct ProbeAnswer {
++    pub outcome: Outcome,
++    pub matched: bool,
++}
++
+ impl DelayTest {
+     pub fn new(
+         outbounds: Option<Arc<Outbounds>>,
+@@ -98,7 +102,7 @@ impl DelayTest {
+             }
+         }
+         let epoch = outbounds.shared.network.current();
+-        let outcome = outbounds
++        let answer = outbounds
+             .url_test_node(
+                 &node,
+                 &self.url,
+@@ -107,11 +111,10 @@ impl DelayTest {
+                 history,
+             )
+             .await;
+-        if let Some(outcome) = outcome {
+-            let answer = answered(&node, &self.url, outcome);
+-            outbounds.feed_smart(&self.url, &[(&node, answer)], epoch);
++        if let Some(answer) = answer {
++            outbounds.feed_smart(&self.url, &[(&node, answer.matched)], epoch);
+             outbounds.shared.request_refresh();
+-            result.value = outcome.value();
++            result.value = answer.outcome.value();
+         }
+         result
+     }
+@@ -127,7 +130,7 @@ impl Outbounds {
+         expected: &StatusRanges,
+         timeout: Duration,
+         history: History,
+-    ) -> Option<Outcome> {
++    ) -> Option<ProbeAnswer> {
+         let epoch = self.shared.network.current();
+         let deadline = Instant::now() + timeout;
+         let probe = self.probe(node, url, expected, deadline);
+@@ -139,6 +142,7 @@ impl Outbounds {
+             Ok(Err(_)) if Instant::now() < deadline => (ProbeResult::Failed, Outcome::Failed),
+             Ok(Err(_)) | Err(_) => (ProbeResult::Failed, Outcome::TimedOut),
+         };
++        let matched = matches!(record, ProbeResult::Completed { matched: true, .. });
+         let events = &self.shared.events;
+         let event = events.enabled().then(|| {
+             CoreEvent::Delay(DelayResult {
+@@ -154,7 +158,7 @@ impl Outbounds {
+         if let Some(notify) = notify {
+             notify();
+         }
+-        Some(outcome)
++        Some(ProbeAnswer { outcome, matched })
+     }
+
+     async fn probe(
+@@ -268,7 +272,13 @@ impl Outbounds {
+     }
+
+     /// Returns the network epoch the round ran on.
+-    pub(crate) async fn run_round(&self, check: &Check, version: u32, nodes: Vec<Node>) -> u64 {
++    pub(crate) async fn run_round(
++        &self,
++        check: &Check,
++        sequence: u64,
++        version: u32,
++        nodes: Vec<Node>,
++    ) -> u64 {
+         let timeout = check
+             .timeout()
+             .unwrap_or_else(|| self.shared.default_timeout());
+@@ -282,17 +292,20 @@ impl Outbounds {
+                     let results = &results;
+                     async move {
+                         if check.version() == version {
+-                            let outcome = self
++                            let answer = self
+                                 .url_test_node(node, url, expected, timeout, History::Configured)
+                                 .await;
+-                            if let Some(outcome) = outcome {
+-                                lock(results).push((node, answered(node, url, outcome)));
++                            if let Some(answer) = answer {
++                                lock(results).push((node, answer.matched));
+                             }
+                         }
+                     }
                  })
                  .await;
              let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
-+            if let Some(group) = self.group(crate::group::GUARDED_PAIR) {
-+                group.observe_pair(check, url, &results, epoch);
++            if let Some(group) = check.guarded_group().and_then(|name| self.group(name)) {
++                group.observe_pair(check, url, &results, epoch, sequence);
 +            }
              self.feed_smart(url, &results, epoch);
          }
          self.shared.request_refresh();
+diff --git a/docs/compatibility.md b/docs/compatibility.md
+index 098bca894b91e83aceb2b82614b9a1784c3c3f49..0253f47c8eac5d173c16d4fec88043aa17cb6a33 100644
+--- a/docs/compatibility.md
++++ b/docs/compatibility.md
+@@ -146,6 +146,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
+ | An invalid `name-cert-verify` value | Used as written when a certificate is verified | Refused when a DNS upstream, node or listener sets up its TLS, without quoting the value |
+ | `memory-watchdog`, `memory-limit`, `memory-safety-margin`, `memory-report-only` | Not keys | Concord extensions for the opt-in process memory watchdog (disabled by default; byte units for `memory-limit` and `memory-safety-margin`). Enabled while the engine is running whenever the resolved value has `memory-watchdog: true`, `memory-report-only: true`, `memory-limit > 0`, or `memory-safety-margin > 0`. Precedence is host explicit RPC `config.apply`/`config.patch` `options` > startup `concord run` CLI flags (`--memory-watchdog`, `--memory-limit`, `--memory-safety-margin`, `--memory-report-only`), or in the iOS library the limit and margin it starts with, > profile YAML. In RPC `options`, omitted fields keep the current host override, while `0` / `false` clears the host override and falls back to CLI/YAML; `SIGHUP` and controller `PUT /configs` reload YAML while preserving both host and CLI overrides. Mode selection: positive `memory-limit` uses fixed-limit mode (`MemoryLimit`); otherwise `Available` mode is used where the OS exposes available memory (Linux/Android cgroup or `/proc/meminfo`, Windows `GlobalMemoryStatusEx`, iOS `os_proc_available_memory`). Where there is no figure to read, as on macOS desktop without a limit or after a failed read, the watchdog stays off and logs a warning when the configuration is applied. `memory-report-only: true` still publishes pressure and runs lossless pool/allocator release, skipping only connection close and session/DNS resets |
+ | Picking a dead `fallback` member | Stores the pick, then tests the member; a connection during the test drops the pick (`adapter/outboundgroup/fallback.go:105-145`) | Stores the pick, then tests the member; a connection during the test uses another member, and the pick stays until the test decides |
++| `concord-pair-guard` | No such fallback option | Optional hysteresis and persistent manual pins for a static two-member fallback. See [Guarded fallback pairs](usage.md#guarded-fallback-pairs) for migration and thresholds. |
+ | Hysteria2 port hopping | Changes only the destination port on the same local UDP socket (`metacubex/sing-quic` `hysteria2/client.go`) | Opens a new local UDP socket on each hop and keeps the previous socket readable until the next hop, matching the official Hysteria2 client and sing-box (and mihomo's Hysteria v1); if an idle connection stays silent across more than one hop before the 10 s keepalive fires, server packets sent to an already-closed port wait for the next client packet |
+ | Hysteria v1 port hopping over `dialer-proxy` | Opens a new UDP association through `dialer-proxy` on each hop (`adapter/outbound/hysteria.go:73-79`, `:261`, `transport/hysteria/conns/udp/hop.go:144-181`) | Keeps the existing `dialer-proxy` UDP session and hops only the destination port; direct connections rotate the local UDP socket as mihomo does |
+ | `type: smart` | Not a group type | Reads vernesong/mihomo's group settings and works without a model. Scores combine probe delay with failure penalties that decay over `interval`. Slow dials or TLS first responses on several sites, and URL tests that are often slow, can raise a member's delay, including for UDP selection. TCP remembers a member per site for an hour after each use. A failure can move the site, including a proxy error before the first response, as can two consecutive slow dials or TLS first responses. See [Smart Groups](usage.md#smart-groups) for thresholds and scope. Consecutive failures reaching `max-failed-times` temporarily eject a member. `policy-priority` divides the delay by the factor in the first matching `pattern:factor` pair (separate pairs with `;`). Factors above 1 prefer a member, the opposite direction to Surge |
+diff --git a/docs/usage.md b/docs/usage.md
+index 9085c3880ddaa6dfe6df2c218b2d69ba7d45175a..7ec3334a7df0397d60b0bd9583094007cdd1bbc8 100644
+--- a/docs/usage.md
++++ b/docs/usage.md
+@@ -210,6 +210,40 @@ and a field it gives replaces the one in force, the patch as a whole list; a rec
+ the file and `--compose` when SIGHUP reads them again. What a recipe turned off and the references it dropped come back with the apply;
+ `profile.preview` shows what a recipe makes without applying it.
+
++## Guarded fallback pairs
++
++Set `concord-pair-guard: true` on a fallback group to use its first proxy as the primary and its second as the backup.
++
++```yaml
++proxy-groups:
++  - name: AI-Guard
++    type: fallback
++    proxies: [primary, backup]
++    concord-pair-guard: true
++    interval: 60
++    lazy: false
++    expected-status: '204'
++    url: https://www.gstatic.com/generate_204
++```
++
++Define both proxies in the profile. The group requires two distinct, testable leaves after filtering. Providers,
++automatic inclusion, nested groups and non-routable members are rejected for an opted-in pair.
++An existing V1 profile that depended on the name `AI-Guard` can keep its group name, rules, interval and saved
++choices by adding the one opt-in line. Omitting that line or setting it to `false` selects ordinary fallback
++behavior, including for a group named `AI-Guard`. The option works under any group name.
++
++Three consecutive complete rounds with a failing primary switch to the backup when the backup succeeds in
++that round. The pair returns after six consecutive primary successes and at least 120 seconds on backup.
++Three consecutive backup failures also return to an available primary immediately. When both fail, the current
++choice stays in place until the alternate succeeds in a qualifying round. A manual selection pins either member
++until cleared, even when it fails. Clearing the pin resumes the automatic choice maintained in the background.
++
++Each observation comes from one complete round of the pair's own health check using that group's expected HTTP
++statuses. Reused, cancelled and incomplete rounds add no evidence. Lazy ticks and time spent asleep generate
++no observations. The usual fallback interval defaults to 300 seconds. Time between completed rounds does not
++reset a streak. A network change discards in-flight evidence and resets streaks and backup dwell, retaining the
++current member. Applying a new profile starts a new automatic choice at the primary.
++
+ ## Smart Groups
+
+ Use a `smart` group to pick a member for new connections from both URL tests and recent traffic. For example,
+diff --git a/schema/config-schema.json b/schema/config-schema.json
+index 0e3011edeb112f33b1c8638165f965cafa71ac6d..99d59761440f5a384c79d402867512a23d948188 100644
+--- a/schema/config-schema.json
++++ b/schema/config-schema.json
+@@ -571,6 +571,7 @@
+       "exclude-filter",
+       "exclude-type",
+       "expected-status",
++      "concord-pair-guard",
+       "include-all",
+       "include-all-proxies",
+       "include-all-providers",

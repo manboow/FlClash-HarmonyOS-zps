@@ -17,6 +17,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: d554943177647474be9fe56495cba4fa5e328944
           path: v1
           persist-credentials: false
@@ -49,6 +53,8 @@ jobs:
           '''
           path.write_text(text + "\n#[tokio::test(start_paused = true)]\n" + test)
           PY
+          cp ../../candidate/tools/repro/v1-shared-url.rs crates/group/src/tests/v1_shared_url.rs
+          echo 'mod v1_shared_url;' >> crates/group/src/tests/mod.rs
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: source/concord
@@ -66,3 +72,20 @@ jobs:
           cat "$RUNNER_TEMP/repro"
           grep -F 'V1 failed to transfer on the third complete round' "$RUNNER_TEMP/repro"
           grep -F '0 passed; 1 failed' "$RUNNER_TEMP/repro"
+          if cargo test --locked -p concord-group guarded_pair_concurrent_shared_url_keeps_its_own_status_match > "$RUNNER_TEMP/shared" 2>&1; then
+            cat "$RUNNER_TEMP/shared"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/shared"
+          grep -F 'left: "a"' "$RUNNER_TEMP/shared"
+          grep -F 'right: "b"' "$RUNNER_TEMP/shared"
+          grep -F '0 passed; 1 failed' "$RUNNER_TEMP/shared"
+      - name: Run V2 against the same pinned toolchain and sources
+        working-directory: source/concord
+        run: |
+          git restore -- crates/group/src/tests/mod.rs crates/group/src/tests/groups.rs
+          git restore --source HEAD -- crates/group/src/group.rs crates/group/src/urltest.rs
+          mv crates/group/src/tests/v1_shared_url.rs "$RUNNER_TEMP/v1_shared_url.rs"
+          git apply --check ../../candidate/patches/ai-guard.patch
+          git apply --whitespace=error-all ../../candidate/patches/ai-guard.patch
+          bash ../../candidate/tools/test-concord.sh .
