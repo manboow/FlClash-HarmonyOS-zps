@@ -63,6 +63,18 @@ index e0a16183f9c259a63ab124187bcd7f8365098c6a..492fd668bcd876637fa3181d3cb99cba
      _connecting = false;
      final session = _session;
      if (session == 0) {
+diff --git a/lib/features/editor/generated/concord_tiers.dart b/lib/features/editor/generated/concord_tiers.dart
+index 716262031502582680a38dcfb2b6b66be1d5bd71..b5bde62df7b2cd196f936258ee0f518212612de6 100644
+--- a/lib/features/editor/generated/concord_tiers.dart
++++ b/lib/features/editor/generated/concord_tiers.dart
+@@ -317,6 +317,7 @@ const concordKeyTiers = <String, Map<String, ConcordTier>>{
+     'exclude-filter': ConcordTier.t0,
+     'exclude-type': ConcordTier.t0,
+     'expected-status': ConcordTier.t0,
++    'concord-pair-guard': ConcordTier.t0,
+     'include-all': ConcordTier.t0,
+     'include-all-proxies': ConcordTier.t0,
+     'include-all-providers': ConcordTier.t0,
 diff --git a/lib/manager/core_manager.dart b/lib/manager/core_manager.dart
 index a3dfc918aaafb887cbb9784dadf4486472863d47..f41114ccaef77478b7127e7f68d2564dc37e0410 100644
 --- a/lib/manager/core_manager.dart

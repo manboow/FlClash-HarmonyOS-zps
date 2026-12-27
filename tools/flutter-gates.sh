@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+dart run tool/generate_concord_tiers.dart --check
 flutter analyze --no-fatal-infos
 cp pubspec.yaml pubspec.yaml.bak
 trap 'mv pubspec.yaml.bak pubspec.yaml' EXIT
