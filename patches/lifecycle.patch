@@ -64,7 +64,7 @@ index e0a16183f9c259a63ab124187bcd7f8365098c6a..492fd668bcd876637fa3181d3cb99cba
      final session = _session;
      if (session == 0) {
 diff --git a/lib/manager/core_manager.dart b/lib/manager/core_manager.dart
-index a3dfc918aaafb887cbb9784dadf4486472863d47..a5e29a0f8cbe834d80508ed805d709934553b37b 100644
+index a3dfc918aaafb887cbb9784dadf4486472863d47..f41114ccaef77478b7127e7f68d2564dc37e0410 100644
 --- a/lib/manager/core_manager.dart
 +++ b/lib/manager/core_manager.dart
 @@ -3,6 +3,7 @@ import 'dart:async';
@@ -75,15 +75,7 @@ index a3dfc918aaafb887cbb9784dadf4486472863d47..a5e29a0f8cbe834d80508ed805d70993
  import 'package:fl_clash/core/core.dart';
  import 'package:fl_clash/enum/enum.dart';
  import 'package:fl_clash/models/models.dart';
-@@ -13,6 +14,7 @@ import 'package:fl_clash/providers/core.dart';
- import 'package:fl_clash/providers/database.dart';
- import 'package:fl_clash/providers/mitm.dart';
- import 'package:fl_clash/providers/state.dart';
-+import 'package:fl_clash/state.dart';
- import 'package:flutter/widgets.dart';
- import 'package:flutter_riverpod/flutter_riverpod.dart';
- import 'package:prism_ui/banner.dart';
-@@ -109,8 +111,17 @@ class _CoreContainerState extends ConsumerState<CoreManager> {
+@@ -109,8 +110,17 @@ class _CoreContainerState extends ConsumerState<CoreManager> {
          _syncLogFeed();
        }
      });
@@ -101,7 +93,7 @@ index a3dfc918aaafb887cbb9784dadf4486472863d47..a5e29a0f8cbe834d80508ed805d70993
        if (visible && _usageOn) {
          _collectUsage();
        }
-@@ -513,13 +524,46 @@ class _CoreContainerState extends ConsumerState<CoreManager> {
+@@ -513,13 +523,46 @@ class _CoreContainerState extends ConsumerState<CoreManager> {
      );
    }
 

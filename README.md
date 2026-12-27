@@ -1,6 +1,9 @@
-# FlClash HarmonyOS v0.97-zps-1
+# FlClash HarmonyOS v0.97-zps-2
 ## 不提供vpn服务，仅作为容器，不储存数据，不承担责任
-个人版自本轮统一采用 `v0.97-zps-N` 命名，末位整数为独立迭代号。本版对应已发布的 `v0.9.7-zza.1`，原 Release 标签、HAP 文件、校验记录与应用内历史版本标识均保留；后续修复从 `v0.97-zps-2` 开始。
+
+当前分支为未签名 ARM64 候选版本。见 [变更、AI-Guard 显式启用、升级、回滚与验收](version/v0.97-zps-2/README.md)。真机验收待完成。V1 的验签脚本和验证记录仅适用于 V1。
+
+在包含两个子模块的干净上游检出目录上执行 `bash tools/prepare-source.sh /path/to/FlClash-ohos`。固定提交和补丁顺序以脚本为准，构建任务见 [工作流](.github/workflows/flclash-ai-guard.yml)。
 
 本项目为基于 FlClash 的非官方个人优化版本（Unofficial Personal Optimized Build），主要面向 HarmonyOS / OpenHarmony。感谢原作者及鸿蒙移植项目的贡献；本项目不代表上游官方，也不由上游维护。
 
@@ -10,6 +13,8 @@
 - 许可证：[GNU GPL-3.0](LICENSE)，保留原始版权及各第三方组件的许可证声明。
 
 本仓库维护个人修改补丁、构建流程及验证记录，问题请在本仓库反馈；非官方版本的问题请勿直接归责于上游。
+
+## V1 历史资料（以下说明仅适用于旧版）
 
 [下载个人版 HAP 和完整源码](https://github.com/manboow/flclash-ohos-build/releases/tag/v0.9.7-zza.1) · [第 7 次构建](https://github.com/manboow/flclash-ohos-build/actions/runs/51628042272) · [验证记录](docs/verification.txt)
 

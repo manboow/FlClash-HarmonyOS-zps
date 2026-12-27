@@ -323,7 +323,7 @@ index ba38808bd5d27a2fe322852f49d61c652dca6bbe..776b8cd22c56ec2d4f5c262b59f568e1
    flutter: '>=3.50.0'
 diff --git a/test/widgets/personal_build_test.dart b/test/widgets/personal_build_test.dart
 new file mode 100644
-index 0000000000000000000000000000000000000000..f11c5d4562754c9fd773b14ff71ca1425156aa42
+index 0000000000000000000000000000000000000000..b8939617dc5b9144e621401467bd1a5647f314c8
 --- /dev/null
 +++ b/test/widgets/personal_build_test.dart
 @@ -0,0 +1,98 @@
@@ -376,8 +376,8 @@ index 0000000000000000000000000000000000000000..f11c5d4562754c9fd773b14ff71ca142
 +    );
 +    await tester.pump();
 +    final l = currentAppLocalizations;
-+    final match = personal ? findsNothing : findsOneWidget;
-+    final label = personal ? 'v0.97-zps-2 Fo zza personally' : 'v$version';
++    const match = personal ? findsNothing : findsOneWidget;
++    const label = personal ? 'v0.97-zps-2 Fo zza personally' : 'v$version';
 +    expect(find.text(label), findsOneWidget);
 +    expect(find.text(l.checkUpdate), match);
 +    expect(find.text(l.autoCheckUpdate), match);
