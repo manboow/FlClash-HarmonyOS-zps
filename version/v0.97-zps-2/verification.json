@@ -1,0 +1,94 @@
+{
+  "project": "FlClash HarmonyOS v0.97-zps-2",
+  "branch": "candidate/v0.97-zps-2",
+  "commit": "25fac048d5a174cdf8b9ed5e67dff9294db23f9e",
+  "base": "d554943177647474be9fe56495cba4fa5e328944",
+  "upstream": "178e263dd23200ca2ebd667a0f850e8867f6650f",
+  "concord": "75f4014f32e149732979cf167485820199263400",
+  "prism": "c661c8040033daac613f12e8bedae0f4d061e69f",
+  "run": "https://github.com/manboow/FlClash-HarmonyOS-zps/actions/runs/52109818470",
+  "attempt": 1,
+  "jobs": [
+    {
+      "id": 161129968909,
+      "html_url": "https://github.com/manboow/FlClash-HarmonyOS-zps/actions/runs/52109818470/job/161129968909",
+      "name": "02 Build ARM64 libraries",
+      "conclusion": "success",
+      "started_at": "2026-12-27T12:39:18Z",
+      "completed_at": "2026-12-27T12:48:46Z"
+    },
+    {
+      "id": 161129969245,
+      "html_url": "https://github.com/manboow/FlClash-HarmonyOS-zps/actions/runs/52109818470/job/161129969245",
+      "name": "01 Concord and ArkTS regressions",
+      "conclusion": "success",
+      "started_at": "2026-12-27T12:39:19Z",
+      "completed_at": "2026-12-27T12:45:21Z"
+    },
+    {
+      "id": 161133522691,
+      "html_url": "https://github.com/manboow/FlClash-HarmonyOS-zps/actions/runs/52109818470/job/161133522691",
+      "name": "03 Flutter analysis and tests",
+      "conclusion": "success",
+      "started_at": "2026-12-27T12:49:00Z",
+      "completed_at": "2026-12-27T13:12:15Z"
+    },
+    {
+      "id": 161142332585,
+      "html_url": "https://github.com/manboow/FlClash-HarmonyOS-zps/actions/runs/52109818470/job/161142332585",
+      "name": "04 Package and verify unsigned HAP",
+      "conclusion": "success",
+      "started_at": "2026-12-27T13:12:33Z",
+      "completed_at": "2026-12-27T13:20:00Z"
+    }
+  ],
+  "artifact": {
+    "id": 17978685116,
+    "name": "FlClash-v0.97-zps-2-candidate-25fac048d5a174cdf8b9ed5e67dff9294db23f9e",
+    "digest": "sha256:ea145bab769dcfdaef5adb766dbc7e3743f5c4676a1012d550b71150ee5742a6",
+    "size_in_bytes": 75832925
+  },
+  "application": {
+    "bundleName": "com.follow.clashzza",
+    "versionName": "0.9.7",
+    "versionCode": 2026122702
+  },
+  "sha256": {
+    "FlClash-v0.97-zps-2-arm64-unsigned.hap": "119b3f2f0fc4b7bfcc965b83054254369e3894186c80244d76496b7bf2570fb0",
+    "FlClash-v0.97-zps-2-source.tar.gz": "56c86ae9154b6ab4418172591731b898f556c63efedf1862b0c072073163a4a3",
+    "candidate.txt": "77f162ddaf63fa5fd07af25a12b2870be287348fe7d8f160c54b41f3705f23f5"
+  },
+  "device": "pending owner signing and testing",
+  "tests": {
+    "arkts": {
+      "passed": 79,
+      "failed": 0,
+      "skipped": 0
+    },
+    "concord": {
+      "passed": 367,
+      "failed": 0,
+      "ignored": 3
+    },
+    "flutter_analyze": "no issues",
+    "flutter_targeted": {
+      "passed": 70,
+      "failed": 0,
+      "skipped": 0
+    },
+    "flutter_full": {
+      "passed": 6859,
+      "failed": 0,
+      "skipped": 86
+    }
+  },
+  "tools": {
+    "node": "24.24.0",
+    "rust": "1.100.0",
+    "flutter": "3.50.0",
+    "flutter_commit": "9b4e3db89ed77afbfe625e074e78b70e4c6d928e",
+    "dart": "3.14.0",
+    "sdk": "26.0.0.821",
+    "go": "1.27.3"
+  }
+}

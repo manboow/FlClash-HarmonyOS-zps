@@ -1,0 +1,2 @@
+# Keep the Windows-generated release manifest byte-identical to SHA256SUMS.
+verification.json -text whitespace=cr-at-eol
