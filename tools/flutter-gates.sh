@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-dart run tool/generate_concord_tiers.dart --check
 flutter analyze --no-fatal-infos
 cp pubspec.yaml pubspec.yaml.bak
 trap 'mv pubspec.yaml.bak pubspec.yaml' EXIT
@@ -17,6 +16,7 @@ assert m and int(m[1]) >= int(sys.argv[2]) and int(m[2] or 0) == int(sys.argv[3]
 print('Verified',sys.argv[1],m[0])
 PY
 }
+suite schema 1 0 test/features/clash_schema_test.dart --plain-name 'the Concord tiers are generated from the core schema'
 suite recovery 6 0 test/providers/ohos_recovery_test.dart
 suite vpn 5 0 test/providers/setup_ohos_test.dart
 suite targeted 5 0 test/lint/length_ratchet_test.dart test/common/release_version_test.dart test/database/backup_task_test.dart
