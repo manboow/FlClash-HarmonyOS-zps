@@ -1,0 +1,2448 @@
+diff --git a/lib/core/api/channels/ohos_channel.dart b/lib/core/api/channels/ohos_channel.dart
+index e0a16183f9c259a63ab124187bcd7f8365098c6a..492fd668bcd876637fa3181d3cb99cba4dca7847 100644
+--- a/lib/core/api/channels/ohos_channel.dart
++++ b/lib/core/api/channels/ohos_channel.dart
+@@ -3,6 +3,14 @@ import 'dart:typed_data';
+
+ import 'package:fl_clash/core/api/frame_channel.dart';
+
++final class OhosExtensionDisconnected implements Exception {
++  const OhosExtensionDisconnected(this.reason);
++  final String reason;
++
++  @override
++  String toString() => reason;
++}
++
+ /// Bridges JSON-RPC session frames across the OHOS MethodChannel to VpnExtAbility.
+ final class OhosRpcFrameChannel implements SessionFrameChannel {
+   OhosRpcFrameChannel({
+@@ -25,6 +33,8 @@ final class OhosRpcFrameChannel implements SessionFrameChannel {
+   int _session = 0;
+   int _generation = 0;
+   bool _connecting = false;
++  int _attempt = 0;
++  bool extensionLost = false;
+   bool _closed = false;
+
+   @override
+@@ -42,14 +52,15 @@ final class OhosRpcFrameChannel implements SessionFrameChannel {
+       return;
+     }
+     _connecting = true;
+-    unawaited(_connect());
++    extensionLost = false;
++    unawaited(_connect(++_attempt));
+   }
+
+-  Future<void> _connect() async {
++  Future<void> _connect(int attempt) async {
+     try {
+       final session = await _openSession();
+-      if (_closed || !_connecting) {
+-        if (session != 0) {
++      if (_closed || !_connecting || attempt != _attempt) {
++        if (session != 0 && session != _session) {
+           unawaited(_closeSession(session));
+         }
+         return;
+@@ -67,6 +78,7 @@ final class OhosRpcFrameChannel implements SessionFrameChannel {
+       _session = session;
+       _events.add(ChannelConnected(++_generation));
+     } catch (error) {
++      if (attempt != _attempt) return;
+       _connecting = false;
+       if (!_closed) {
+         _events.add(ChannelDisconnected(_generation, error: error));
+@@ -83,6 +95,8 @@ final class OhosRpcFrameChannel implements SessionFrameChannel {
+
+   @override
+   void disconnect([Object? error]) {
++    _attempt++;
++    extensionLost = _session != 0 && error is OhosExtensionDisconnected;
+     _connecting = false;
+     final session = _session;
+     if (session == 0) {
+diff --git a/lib/manager/core_manager.dart b/lib/manager/core_manager.dart
+index a3dfc918aaafb887cbb9784dadf4486472863d47..a5e29a0f8cbe834d80508ed805d709934553b37b 100644
+--- a/lib/manager/core_manager.dart
++++ b/lib/manager/core_manager.dart
+@@ -3,6 +3,7 @@ import 'dart:async';
+ import 'package:collection/collection.dart';
+
+ import 'package:fl_clash/common/common.dart';
++import 'package:fl_clash/core/api/channels/ohos_channel.dart';
+ import 'package:fl_clash/core/core.dart';
+ import 'package:fl_clash/enum/enum.dart';
+ import 'package:fl_clash/models/models.dart';
+@@ -13,6 +14,7 @@ import 'package:fl_clash/providers/core.dart';
+ import 'package:fl_clash/providers/database.dart';
+ import 'package:fl_clash/providers/mitm.dart';
+ import 'package:fl_clash/providers/state.dart';
++import 'package:fl_clash/state.dart';
+ import 'package:flutter/widgets.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:prism_ui/banner.dart';
+@@ -109,8 +111,17 @@ class _CoreContainerState extends ConsumerState<CoreManager> {
+         _syncLogFeed();
+       }
+     });
++    if (system.isOhos) {
++      ref.listenManual(suspendProvider, (_, excluded) {
++        if (excluded) ref.read(setupActionProvider.notifier).ohosRecovery.cancel();
++      });
++      ref.listenManual(appSettingProvider.select((state) => state.autoRun), (_, enabled) {
++        if (!enabled) ref.read(setupActionProvider.notifier).ohosRecovery.cancel();
++      });
++    }
+     ref.listenManual(appVisibleProvider, (_, visible) {
+       _setAway(!visible);
++      if (visible && system.isOhos) _recoverOhos();
+       if (visible && _usageOn) {
+         _collectUsage();
+       }
+@@ -513,13 +524,46 @@ class _CoreContainerState extends ConsumerState<CoreManager> {
+     );
+   }
+
++  bool get _allowsRecovery =>
++      mounted &&
++      !ref.read(isDeveloperBuildProvider) &&
++      ref.read(initProvider) &&
++      ref.read(appSettingProvider).autoRun &&
++      !ref.read(suspendProvider);
++
++  void _recoverOhos() {
++    final setup = ref.read(setupActionProvider.notifier);
++    setup.ohosRecovery.foreground(
++      eligible: () =>
++          _allowsRecovery &&
++          ref.read(appVisibleProvider) &&
++          ref.read(coreStatusProvider) == CoreStatus.disconnected &&
++          setup.wantsRunning &&
++          !setup.ohosTransitionInProgress &&
++          !setup.restarting,
++      restart: (current) async {
++        final ok = await setup.recoverOhos(current);
++        return current() && mounted && ok && setup.ohosRunningConfirmed;
++      },
++    );
++  }
++
+   void _onCrash(String message) {
+     if (ref.read(coreStatusProvider) != CoreStatus.connected) {
+       return;
+     }
+     ref.read(coreStatusProvider.notifier).value = CoreStatus.disconnected;
+     ref.read(coreStopReasonProvider.notifier).value = message;
+-    ref.read(setupActionProvider.notifier).onCoreLost();
++    final setup = ref.read(setupActionProvider.notifier);
++    if (system.isOhos) {
++      final frames = _core.androidService?.frames;
++      setup.ohosRecovery.lost(
++        confirmed: setup.ohosRunningConfirmed && setup.wantsRunning,
++        unexpected: frames is OhosRpcFrameChannel && frames.extensionLost,
++        allowed: _allowsRecovery && !setup.restarting,
++      );
++    }
++    setup.onCoreLost();
+     if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+       dialogs.showBanner(message, level: BannerLevel.error);
+     }
+diff --git a/lib/plugins/service.dart b/lib/plugins/service.dart
+index 255098d1c74cef17679d8a07b5352fe75894515a..74d306269a75f079cd15ca84a517c31ab0447bcf 100644
+--- a/lib/plugins/service.dart
++++ b/lib/plugins/service.dart
+@@ -196,11 +196,18 @@ class Service {
+             _ohosFrames.receiveFrame(session, frame);
+           }
+           break;
++        case 'vpnRuntime':
++          final observation = call.arguments as Map<Object?, Object?>;
++          final value = observation['runTime'];
++          if (observation['serial'] == _ohosSerial && value is int && value >= 0) {
++            onOhosRuntime?.call(value);
++          }
++          break;
+         case 'disconnected':
+           commonPrint.log('Core service disconnected: ${call.arguments}');
+           if (system.isOhos) {
+             _ohosFrames.disconnect(
+-              StateError(
++              OhosExtensionDisconnected(
+                 call.arguments?.toString() ??
+                     currentAppLocalizations.coreStoppedDesc,
+               ),
+@@ -318,14 +325,24 @@ class Service {
+
+   Future<void> clearUsage() => methodChannel.invokeMethod<void>('clearUsage');
+
+-  Future<bool> ohosStart() async =>
+-      await methodChannel.invokeMethod<bool>('start') ?? false;
++  int _ohosSerial = 0;
++  void Function(int)? onOhosRuntime;
++
++  Future<bool> ohosStart() => _ohosCommand('start');
+
+-  Future<bool> ohosStop() async =>
+-      await methodChannel.invokeMethod<bool>('stop') ?? false;
++  Future<bool> ohosStop() => _ohosCommand('stop');
+
+-  Future<int> ohosGetRunTime() async =>
+-      await methodChannel.invokeMethod<int>('getRunTime') ?? 0;
++  Future<bool> _ohosCommand(String method) async {
++    final answer = await methodChannel.invokeMethod<bool>(method, ++_ohosSerial);
++    if (answer == null) throw StateError('Missing VPN command response');
++    return answer;
++  }
++
++  Future<int> ohosGetRunTime() async {
++    final time = await methodChannel.invokeMethod<int>('getRunTime');
++    if (time == null || time < 0) throw StateError('VPN runtime unavailable');
++    return time;
++  }
+
+   bool get hasListeners {
+     return _listeners.isNotEmpty;
+diff --git a/lib/providers/action.dart b/lib/providers/action.dart
+index 1123c271e8f14f5a266822f6195742fbdd4053f3..a0271bfbd0d3876209ef8f02027f691ccc4ca44c 100644
+--- a/lib/providers/action.dart
++++ b/lib/providers/action.dart
+@@ -22,7 +22,9 @@ import 'package:fl_clash/enum/enum.dart';
+ import 'package:fl_clash/models/models.dart';
+ import 'package:fl_clash/plugins/app.dart';
+ import 'package:fl_clash/plugins/service.dart';
++import 'package:fl_clash/providers/actions/ohos_recovery.dart';
+ import 'package:fl_clash/providers/actions/setup_apply.dart';
++import 'package:fl_clash/providers/actions/setup_ohos.dart';
+ import 'package:fl_clash/providers/actions/setup_profile.dart';
+ import 'package:fl_clash/providers/actions/setup_run.dart';
+ import 'package:fl_clash/providers/actions/setup_runtime.dart';
+@@ -45,6 +47,7 @@ export 'package:fl_clash/providers/actions/setup_run.dart'
+
+ part 'actions/common.dart';
+ part 'actions/setup.dart';
++part 'actions/setup_ohos_lifecycle.dart';
+ part 'actions/setup_tun.dart';
+ part 'actions/setup_restart.dart';
+ part 'actions/setup_tailnet.dart';
+diff --git a/lib/providers/actions/common.dart b/lib/providers/actions/common.dart
+index cc19f0a7f2d5406efb3451b183d0261cde09a66b..51c7b8f350c843d4cba0c4b4f8a379b1b4be21ee 100644
+--- a/lib/providers/actions/common.dart
++++ b/lib/providers/actions/common.dart
+@@ -17,8 +17,10 @@ class CommonAction extends _$CommonAction {
+   }
+
+   void toggleRunning() {
+-    final running = !ref.read(isStartProvider);
+     final setup = ref.read(setupActionProvider.notifier);
++    final running = setup.isOhos && setup.ohosTransitionInProgress
++        ? !setup._ohosToggleTarget
++        : !ref.read(isStartProvider);
+     if (setup._android != null) {
+       final view = ref.read(androidServiceViewProvider);
+       if (running && (!view.known || view.animation == true)) return;
+diff --git a/lib/providers/actions/ohos_recovery.dart b/lib/providers/actions/ohos_recovery.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..86bcac5ba3f2a36627492d046149c6db256a4a8b
+--- /dev/null
++++ b/lib/providers/actions/ohos_recovery.dart
+@@ -0,0 +1,77 @@
++import 'dart:async';
++
++/// One recovery budget across foreground changes and short-lived sessions.
++final class OhosRecovery {
++  static const _delays = [Duration.zero, Duration(seconds: 3), Duration(seconds: 12)];
++  int _generation = 0;
++  int _attempts = 0;
++  bool _pending = false;
++  bool _busy = false;
++  Timer? _cooldown;
++  Timer? _stable;
++
++  bool get pending => _pending;
++  bool get busy => _busy;
++
++  void lost({
++    required bool confirmed,
++    required bool unexpected,
++    required bool allowed,
++  }) {
++    _stable?.cancel();
++    if (_busy || _pending) return;
++    _pending = confirmed && unexpected && allowed && _attempts < _delays.length;
++  }
++
++  void cancel() {
++    _generation++;
++    _pending = false;
++    _cooldown?.cancel();
++    _cooldown = null;
++    _stable?.cancel();
++    _attempts = 0;
++  }
++
++  void foreground({
++    required bool Function() eligible,
++    required Future<bool> Function(bool Function() current) restart,
++  }) {
++    if (!_pending || _busy || _cooldown != null || !eligible()) return;
++    final token = _generation;
++    bool current() => token == _generation;
++    Future<void> attempt() async {
++      if (!current() || !_pending || _busy || !eligible()) return;
++      _busy = true;
++      _attempts++;
++      var confirmed = false;
++      try {
++        confirmed = await restart(current);
++      } catch (_) {
++        // The lifecycle owner records the error. A failed relaunch may retry.
++      } finally {
++        _busy = false;
++      }
++      if (!current()) return;
++      if (confirmed) {
++        _pending = false;
++        _stable = Timer(const Duration(seconds: 120), () {
++          if (current()) _attempts = 0;
++        });
++      } else if (_attempts >= _delays.length) {
++        _pending = false;
++      } else if (eligible()) {
++        foreground(eligible: eligible, restart: restart);
++      }
++    }
++
++    final delay = _delays[_attempts];
++    if (delay == Duration.zero) {
++      unawaited(attempt());
++    } else {
++      _cooldown = Timer(delay, () {
++        _cooldown = null;
++        unawaited(attempt());
++      });
++    }
++  }
++}
+diff --git a/lib/providers/actions/setup.dart b/lib/providers/actions/setup.dart
+index c19e2b0d7b48232a55a9c72f818664885bdcc55c..5b881fbd25b4166a8f44eff1ec949cbae4b347fe 100644
+--- a/lib/providers/actions/setup.dart
++++ b/lib/providers/actions/setup.dart
+@@ -2,7 +2,7 @@ part of '../action.dart';
+
+ @Riverpod(keepAlive: true)
+ class SetupAction extends _$SetupAction
+-    with _SetupTunAuthorization, _SetupRestart, _SetupTailnet {
++    with _SetupTunAuthorization, _SetupRestart, _SetupTailnet, _SetupOhos {
+   @override
+   CoreController get _core => ref.read(coreHandlerProvider);
+
+@@ -17,19 +17,25 @@ class SetupAction extends _$SetupAction
+   );
+   @override
+   final _setupScheduler = SerialTaskScheduler();
++  @override
+   late final _runs = RunLedger(() => ref);
+
+   void observeService() {
+     _android?.observe();
+   }
+
++  @override
+   DateTime? _confirmedStart;
+   Future<void>? _initialRun;
+   var _resumeOnRestart = false;
+   var _pendingForceApply = false;
+
+   @override
+-  void build() {}
++  void build() {
++    ref.onDispose(ohosRecovery.cancel);
++  }
++
++  final ohosRecovery = OhosRecovery();
+
+   Future<bool> fullSetup() async {
+     ref.read(proxiesActionProvider.notifier).cancelDelayTests();
+@@ -52,6 +58,7 @@ class SetupAction extends _$SetupAction
+     }
+   }
+
++  @override
+   RunClock get _clock => ref.read(runClockProvider.notifier);
+
+   void _setLocalRunning(bool running) {
+@@ -59,9 +66,6 @@ class SetupAction extends _$SetupAction
+     _clock.setRunning(running);
+   }
+
+-  @protected
+-  bool get isOhos => system.isOhos;
+-
+   void _dropPendingApply() {
+     debouncer.cancel(FunctionTag.applyProfile);
+     _pendingForceApply = false;
+@@ -79,24 +83,9 @@ class SetupAction extends _$SetupAction
+     null => null,
+   };
+
+-  late final Service? _ohosService =
+-      !ref.read(isDeveloperBuildProvider) && isOhos
+-      ? _core.androidService
+-      : null;
+-
+   /// Whether a Core restart ends the run, leaving the fresh Core to be told of it.
+   bool get _endsWithCore => _android == null;
+
+-  /// With no service to have kept a run, only auto-run asks for one.
+-  @protected
+-  Future<int?> restoreService(bool autoRun) async {
+-    if (_ohosService case final service?) {
+-      final runTime = await service.ohosGetRunTime();
+-      if (runTime > 0) return runTime;
+-    }
+-    return autoRun ? 0 : null;
+-  }
+-
+   @protected
+   Future<void> setListening(bool on) =>
+       on ? _core.api.startEngine() : _core.api.stopEngine();
+@@ -121,39 +110,16 @@ class SetupAction extends _$SetupAction
+         _runs.isCurrent(run) &&
+         (!run.running || ref.read(suspendProvider) == suspended);
+     if (run.running && suspended && !policy) return;
++    final ohos = _ohosService;
++    if (ohos != null) {
++      Future<void> deliver() =>
++          _deliverOhos(ohos, run, run.running && !suspended, wanted);
++      if (policy || preload) return deliver();
++      return _acrossRestart(deliver);
++    }
+     Future<void> deliver() => _runs.listener.run(() async {
+       if (!wanted()) return;
+       final listen = run.running && !suspended;
+-      if (_ohosService case final service?) {
+-        if (listen) {
+-          await ref.read(vpnOptionsProvider.future);
+-          if (!wanted()) return;
+-          final refused = await service.syncState(ref.read(sharedStateProvider));
+-          if (refused.isNotEmpty) throw StateError(refused);
+-          await setListening(true);
+-          if (!await service.ohosStart()) {
+-            await setListening(false);
+-            throw CoreMethodException(
+-              code: 'service_refused',
+-              message: ServiceFailure.service.label,
+-            );
+-          }
+-          unawaited(app?.setBackgroundRunning(true));
+-          run.phase = DispatchPhase.sent;
+-          final runTime = await service.ohosGetRunTime();
+-          _confirm(
+-            runTime > 0 ? DateTime.fromMillisecondsSinceEpoch(runTime) : clock.now(),
+-            show: wanted(),
+-          );
+-        } else {
+-          await service.ohosStop();
+-          await setListening(false);
+-          unawaited(app?.setBackgroundRunning(false));
+-          if (!run.running) run.phase = DispatchPhase.stopped;
+-          _confirm(null, show: wanted());
+-        }
+-        return;
+-      }
+       await setListening(listen);
+       if (listen) {
+         run.phase = DispatchPhase.sent;
+@@ -253,10 +219,19 @@ class SetupAction extends _$SetupAction
+     if (accepted != null) await _initialize(accepted);
+   }
+
+-  bool get wantsRunning => ref.read(isStartProvider) || _resumeOnRestart;
++  bool get wantsRunning =>
++      (_ohosService == null
++          ? ref.read(isStartProvider)
++          : (_runs.latest?.running ?? ref.read(isStartProvider))) ||
++      _resumeOnRestart;
+
+   /// The lost session gets no stop; work begun for the old run stops counting.
+   void onCoreLost() {
++    if (isOhos && !ohosRunningConfirmed) {
++      _confirmedStart = null;
++      _setLocalRunning(false);
++      return;
++    }
+     if (!_endsWithCore || !_clock.running) return;
+     _resumeOnRestart = true;
+     final lost = _runs.latest;
+@@ -267,6 +242,7 @@ class SetupAction extends _$SetupAction
+   }
+
+   void resumeOnRestart() {
++    ohosRecovery.cancel();
+     if (_endsWithCore) {
+       _resumeOnRestart = true;
+     } else {
+@@ -298,6 +274,7 @@ class SetupAction extends _$SetupAction
+   });
+
+   Future<bool> setRunning(bool running, {bool initialize = false}) {
++    ohosRecovery.cancel();
+     if (running &&
+         !initialize &&
+         !ref.read(initProvider) &&
+@@ -326,7 +303,7 @@ class SetupAction extends _$SetupAction
+     _runs.restoring = null;
+     _runs.latest = run;
+     _resumeOnRestart = false;
+-    if (_endsWithCore) _setLocalRunning(run.running);
++    if (_endsWithCore && _ohosService == null) _setLocalRunning(run.running);
+     return run;
+   }
+
+@@ -465,7 +442,7 @@ class SetupAction extends _$SetupAction
+     _resetTraffic();
+     // A silent Core is gone or hung; running again would proxy traffic to it.
+     if (unanswered case (final error, final stackTrace)) {
+-      if (_endsWithCore) _confirm(null);
++      if (_endsWithCore && _ohosService == null) _confirm(null);
+       Error.throwWithStackTrace(error, stackTrace);
+     }
+     return true;
+@@ -541,11 +518,12 @@ class SetupAction extends _$SetupAction
+   }
+
+   void _rollbackRunning(RunRequest request) {
+-    if (_endsWithCore && _runs.isCurrent(request)) {
++    if (_endsWithCore && _ohosService == null && _runs.isCurrent(request)) {
+       _showConfirmed();
+     }
+   }
+
++  @override
+   void _showConfirmed() {
+     _clock.restoreStartTime(_confirmedStart);
+     _setLocalRunning(_confirmedStart != null);
+diff --git a/lib/providers/actions/setup_ohos.dart b/lib/providers/actions/setup_ohos.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7b769926a07c671c0c12ca179b65993bb443001
+--- /dev/null
++++ b/lib/providers/actions/setup_ohos.dart
+@@ -0,0 +1,24 @@
++import 'package:fl_clash/common/app_localizations.dart';
++import 'package:fl_clash/core/api/errors.dart';
++import 'package:fl_clash/plugins/service.dart';
++
++Future<DateTime> startOhosRun(Service service) async {
++  final accepted = await service.ohosStart();
++  final time = accepted ? await service.ohosGetRunTime() : 0;
++  if (time <= 0) {
++    throw CoreMethodException(
++      code: 'service_refused',
++      message: currentAppLocalizations.vpnServiceStartFailed,
++    );
++  }
++  return DateTime.fromMillisecondsSinceEpoch(time);
++}
++
++Future<void> stopOhosRun(Service service) async {
++  if (!await service.ohosStop()) {
++    throw CoreMethodException(
++      code: 'service_refused',
++      message: currentAppLocalizations.serviceFailed,
++    );
++  }
++}
+diff --git a/lib/providers/actions/setup_ohos_lifecycle.dart b/lib/providers/actions/setup_ohos_lifecycle.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..9de3ddf11f4b36585a011415a7ec7799c4c35743
+--- /dev/null
++++ b/lib/providers/actions/setup_ohos_lifecycle.dart
+@@ -0,0 +1,92 @@
++part of '../action.dart';
++
++mixin _SetupOhos on _$SetupAction {
++  CoreController get _core;
++  RunLedger get _runs;
++  RunClock get _clock;
++  DateTime? get _confirmedStart;
++  set _confirmedStart(DateTime? value);
++  void _showConfirmed();
++
++  bool get isOhos => system.isOhos;
++
++  late final Service? _ohosService =
++      !ref.read(isDeveloperBuildProvider) && isOhos
++      ? _core.androidService
++      : null;
++
++  RunRequest? _ohosPending;
++  bool _ohosUnknown = false;
++
++  bool get ohosTransitionInProgress =>
++      _ohosPending != null || _ohosUnknown || _runs.preparing != null;
++
++  bool get ohosRunningConfirmed =>
++      !ohosTransitionInProgress &&
++      _confirmedStart != null &&
++      _runs.latest?.phase == DispatchPhase.sent;
++
++  bool get _ohosToggleTarget =>
++      ohosTransitionInProgress ? (_runs.latest?.running ?? false) : _clock.running;
++
++  /// With no service to have kept a run, only auto-run asks for one.
++  @protected
++  Future<int?> restoreService(bool autoRun) async {
++    if (_ohosService case final service?) {
++      final runTime = await service.ohosGetRunTime();
++      if (runTime > 0) return runTime;
++    }
++    return autoRun ? 0 : null;
++  }
++
++  Future<void> _deliverOhos(
++    Service service,
++    RunRequest run,
++    bool listen,
++    bool Function() wanted,
++  ) async {
++    if (!wanted()) return;
++    _ohosPending = run;
++    void observed(int time) {
++      if (!wanted()) return;
++      _ohosPending = null;
++      _ohosUnknown = false;
++      if (time > 0) {
++        if (listen) run.phase = DispatchPhase.sent;
++        _confirmedStart = DateTime.fromMillisecondsSinceEpoch(time);
++      } else {
++        if (!run.running) run.phase = DispatchPhase.stopped;
++        _confirmedStart = null;
++      }
++      _showConfirmed();
++      unawaited(app?.setBackgroundRunning(time > 0));
++    }
++
++    try {
++      if (listen) {
++        await ref.read(vpnOptionsProvider.future);
++        if (!wanted()) return;
++        final error = await service.syncState(ref.read(sharedStateProvider));
++        if (!wanted()) return;
++        if (error.isNotEmpty) throw StateError(error);
++        service.onOhosRuntime = observed;
++        final time = await startOhosRun(service);
++        observed(time.millisecondsSinceEpoch);
++      } else {
++        service.onOhosRuntime = observed;
++        await stopOhosRun(service);
++        observed(0);
++      }
++    } catch (_) {
++      if (!wanted()) return;
++      try {
++        observed(await service.ohosGetRunTime());
++      } catch (_) {
++        if (wanted()) _ohosUnknown = true;
++      }
++      rethrow;
++    } finally {
++      if (identical(_ohosPending, run)) _ohosPending = null;
++    }
++  }
++}
+diff --git a/lib/providers/actions/setup_restart.dart b/lib/providers/actions/setup_restart.dart
+index 1cde2a3f10f431c11538b7f8e24bcfc6250541f0..0d59c71180f6d4696984464b2c552b68ad0c975e 100644
+--- a/lib/providers/actions/setup_restart.dart
++++ b/lib/providers/actions/setup_restart.dart
+@@ -8,7 +8,8 @@ final class CoreRestart {
+   Preparation? _run;
+   _RestartStep _pending = _RestartStep.fresh;
+
+-  CoreRestart._();
++  final bool Function()? current;
++  CoreRestart._([this.current]);
+
+   void _hold(TunGrant grant) => _grant = grant;
+
+@@ -37,6 +38,13 @@ mixin _SetupRestart on _$SetupAction, _SetupTunAuthorization {
+
+   Future<bool> restartCore() => _joinRunning() ?? _runRestart(CoreRestart._());
+
++  Future<bool> recoverOhos(bool Function() current) {
++    if (!current() || _restart != null) return Future.value(false);
++    return _runRestart(CoreRestart._(current));
++  }
++
++  bool get restarting => _restart != null;
++
+   Future<bool>? _joinRunning() {
+     final running = _restart;
+     running?._ask(_RestartStep.reapply);
+@@ -92,10 +100,12 @@ mixin _SetupRestart on _$SetupAction, _SetupTunAuthorization {
+         step != _RestartStep.idle;
+         step = request._take()
+       ) {
++        if (request.current?.call() == false) break;
+         if (step == _RestartStep.fresh && !await core._relaunch()) {
+           succeeded = false;
+           break;
+         }
++        if (request.current?.call() == false) break;
+         succeeded = await _applyAfterRestart(request, step) is SetupApplied;
+       }
+     } catch (error) {
+diff --git a/ohos/entry/src/main/ets/GlobalState.ets b/ohos/entry/src/main/ets/GlobalState.ets
+index 9153d9d4e0ed0907d2b905cafe9d160d4a3c74ca..3d99e9efa6c62e76eaad8e0725f27b2adee52590 100644
+--- a/ohos/entry/src/main/ets/GlobalState.ets
++++ b/ohos/entry/src/main/ets/GlobalState.ets
+@@ -1,7 +1,7 @@
+ import { State } from './models/State'
+
+ export enum RunState {
+-  start, pending, stop
++  start, pending, stop, unknown
+ }
+
+ export class GlobalState {
+@@ -13,14 +13,14 @@ export class GlobalState {
+     AppStorage.setOrCreate('shared_state', state)
+   }
+   get runTime(): number {
+-    if (!AppStorage.has('run_time')) AppStorage.setOrCreate('run_time', 0)
++    if (!AppStorage.has('run_time')) AppStorage.setOrCreate('run_time', -1)
+     return AppStorage.get('run_time') as number
+   }
+   set runTime(timestamp: number) {
+     AppStorage.setOrCreate('run_time', timestamp)
+   }
+   get runState(): RunState {
+-    if (!AppStorage.has('run_state')) AppStorage.setOrCreate('run_state', RunState.stop)
++    if (!AppStorage.has('run_state')) AppStorage.setOrCreate('run_state', RunState.unknown)
+     return AppStorage.get('run_state') as RunState
+   }
+   set runState(state: RunState) {
+@@ -42,4 +42,4 @@ export class GlobalState {
+   }
+ }
+
+-export const globalState = new GlobalState()
+\ No newline at end of file
++export const globalState = new GlobalState()
+diff --git a/ohos/entry/src/main/ets/entryability/EntryAbility.ets b/ohos/entry/src/main/ets/entryability/EntryAbility.ets
+index 56396407d7f57b0b8a34a840a1bfa1e133830f9b..f698d3e2854a271b165bd3a0c3d08397a427e0ad 100644
+--- a/ohos/entry/src/main/ets/entryability/EntryAbility.ets
++++ b/ohos/entry/src/main/ets/entryability/EntryAbility.ets
+@@ -86,8 +86,7 @@ export class ResultStub extends rpc.RemoteObject {
+   }
+
+   onRemoteMessageRequest(code: number, send: rpc.MessageSequence, reply: rpc.MessageSequence, option: rpc.MessageOption): boolean | Promise<boolean> {
+-    const data = send.readLong()
+-    this.onResult(data)
++    this.onResult(send.getReadableBytes() >= 8 ? send.readLong() : -1)
+     return true
+   }
+ }
+@@ -97,6 +96,7 @@ export default class EntryAbility extends FlutterAbility {
+   private notificationManager: NotificationManager | undefined
+   private connecting: Promise<Connection> | undefined
+   private connectionGeneration: number = 0
++  private destroyed: boolean = false
+   private disconnecting: Promise<void> | undefined
+   private onDisconnected: ((message: string) => void) | undefined
+   private unlock: (() => void) | undefined
+@@ -123,7 +123,7 @@ export default class EntryAbility extends FlutterAbility {
+     super.onCreate(want, launchParam)
+     this.linkPlugin.pushLink(want.uri)
+     this.notificationManager = new NotificationManager(this.context)
+-    this.notificationManager?.subscribe()
++    this.notificationManager.subscribe()
+
+     hiAppEvent.addWatcher({
+       name: 'AppCrashWatcher',
+@@ -154,20 +154,33 @@ export default class EntryAbility extends FlutterAbility {
+   }
+
+   onDestroy(): void {
++    this.destroyed = true
++    this.lock.revoke(this.context.abilityInfo.name)
++    this.notificationManager?.unsubscribe()
++    this.notificationManager = undefined
+     super.onDestroy()
+     this.disconnect()
+-    this.notificationManager?.unsubscribe()
++  }
++
++  requestBackgroundRunning(running: boolean, runTime: number): string | undefined {
++    return this.notificationManager?.request(running, runTime)
+   }
+
+   private connect(): Promise<Connection> {
+     return (this.disconnecting ?? Promise.resolve()).then(() => {
++      if (this.destroyed) throw new Error('EntryAbility destroyed')
+       return this.lock.acquire(this.context.abilityInfo.name).then((unlock: () => void) => {
++        if (this.destroyed) {
++          unlock()
++          throw new Error('EntryAbility destroyed')
++        }
+         this.unlock = unlock
+         const want: Want = {
+           bundleName: this.context.applicationInfo.name,
+           abilityName: 'VpnExtAbility',
+         }
+         return vpnExtension.startVpnExtensionAbility(want).then(() => {
++          if (this.destroyed) throw new Error('EntryAbility destroyed')
+           return this.connectService(want, this.context)
+         }).catch((err: Error) => {
+           if (this.unlock) {
+@@ -189,7 +202,11 @@ export default class EntryAbility extends FlutterAbility {
+       let connected = false
+       id = context.connectServiceExtensionAbility(want, {
+         onConnect: (elementName: bundleManager.ElementName, remote: rpc.RemoteObject) => {
+-          if (generation !== this.connectionGeneration) return
++          if (generation !== this.connectionGeneration || this.destroyed) {
++            context.disconnectServiceExtensionAbility(id).catch(() => {})
++            reject(new Error('VPN binding superseded'))
++            return
++          }
+           clearTimeout(timer)
+           connected = true
+           resolve({id, remote})
+@@ -211,6 +228,8 @@ export default class EntryAbility extends FlutterAbility {
+           this.onDisconnected?.(`${elementName.abilityName} disconnected unexpectedly${suffix}`)
+         },
+         onFailed: (code: number) => {
++          if (generation !== this.connectionGeneration) return
++          this.connectionGeneration++
+           clearTimeout(timer)
+           reject(new Error(`connectServiceExtensionAbility failed: ${code}`))
+         },
+@@ -401,6 +420,9 @@ export default class EntryAbility extends FlutterAbility {
+       const reply = rpc.MessageSequence.create()
+       options.setAsync(false)
+       return remote.sendMessageRequest(RPCType.getRunTime, send, reply, options).then((requestResult: rpc.RequestResult) => {
++        if (requestResult.errCode !== 0 || requestResult.reply.getReadableBytes() < 8) {
++          throw new Error(`Invalid VPN runtime response: ${requestResult.errCode}`)
++        }
+         return requestResult.reply.readLong()
+       }).finally(() => {
+         send.reclaim()
+diff --git a/ohos/entry/src/main/ets/entryability/TempAbility.ets b/ohos/entry/src/main/ets/entryability/TempAbility.ets
+index fc30ce00f40f62ec218b6a4ca9dabc5020da62b1..fc0ce6f8cd7bb1fae49cd1ea7b5f06fa34359b92 100644
+--- a/ohos/entry/src/main/ets/entryability/TempAbility.ets
++++ b/ohos/entry/src/main/ets/entryability/TempAbility.ets
+@@ -1,28 +1,19 @@
+ import { UIAbility, Want, common, bundleManager } from '@kit.AbilityKit'
+-import { vpnExtension } from '@kit.NetworkKit'
+ import { commonEventManager } from '@kit.BasicServicesKit'
+ import { rpc } from '@kit.IPCKit'
+-import { deviceInfo } from '@kit.BasicServicesKit'
+-import { VpnOptions } from '../models/State'
+-import { ChunkedSender } from '../utils/Rpc'
+ import { Lock } from '../utils/Lock'
+-import { RPCType } from '../extensionAbility/VpnExtAbility'
+-import { CallbackStub, ResultStub } from './EntryAbility'
+ import { globalState, RunState } from '../GlobalState'
+ import NotificationManager from '../managers/NotificationManager'
+
+-interface Connection {
+-  id: number
+-  remote: rpc.RemoteObject
+-}
+-
+ export default class TempAbility extends UIAbility {
+-  private sender: ChunkedSender = new ChunkedSender()
+   private subscriber: commonEventManager.CommonEventSubscriber
+   private notificationManager: NotificationManager | undefined
+-  private connecting: Promise<Connection> | undefined
+-  private disconnecting: Promise<void> | undefined
++  private disposed: boolean = false
++  private generation: number = 0
++  private connectionId: number = -1
+   private unlock: (() => void) | undefined
++  private binding: Promise<void> = Promise.resolve()
++  private terminating: boolean = false
+   private get lock(): Lock {
+     if (!AppStorage.has('ipc_lock')) AppStorage.setOrCreate('ipc_lock', new Lock())
+     return AppStorage.get('ipc_lock') as Lock
+@@ -40,129 +31,78 @@ export default class TempAbility extends UIAbility {
+       this.context.terminateSelf()
+     } else {
+       this.notificationManager = new NotificationManager(this.context)
+-      this.notificationManager?.subscribe()
++      this.notificationManager.subscribe()
+       commonEventManager.subscribeToEvent(this.subscriber, (commonEventData: commonEventManager.CommonEventData) => {
+         if (commonEventData.event === 'SERVICE_YIELD') {
+-          this.disconnect()
+-        } else if (commonEventData.event === 'SERVICE_STOP') {
+-          this.context.terminateSelf()
++          this.yieldBinding()
++        } else if (commonEventData.event === 'SERVICE_STOP' && !this.terminating && globalState.runState === RunState.stop &&
++          this.notificationManager?.isCurrentStop(commonEventData.data)) {
++          this.terminating = true
++          this.context.terminateSelf().catch((err: Error) => {
++            this.terminating = false
++            console.warn(`TempAbility termination failed: ${err.message ?? err}`)
++          })
+         }
+       })
+
+-      if (!this.connecting) this.connecting = this.connect()
++      this.bind()
+       globalState.excludeState = true
+     }
+   }
+
+   onDestroy(): void {
+-    this.disconnect()
++    this.disposed = true
++    this.yieldBinding()
+     this.notificationManager?.unsubscribe()
++    this.notificationManager = undefined
+     commonEventManager.unsubscribe(this.subscriber)
+     globalState.excludeState = false
+   }
+
+-  private connect(setup?: boolean): Promise<Connection> {
+-    return (this.disconnecting ?? Promise.resolve()).then(() => {
+-      return this.lock.acquire(this.context.abilityInfo.name).then((unlock: () => void) => {
+-        this.unlock = unlock
+-        const want: Want = {
+-          bundleName: this.context.applicationInfo.name,
+-          abilityName: 'VpnExtAbility',
+-        }
+-        return vpnExtension.startVpnExtensionAbility(want).then(() => {
+-          return this.connectService(want, this.context, setup)
+-        }).catch((err: Error) => {
+-          if (this.unlock) {
+-            this.unlock()
+-            this.unlock = undefined
+-          }
+-          this.connecting = undefined
+-          this.context.terminateSelf()
+-          throw err
+-        })
+-      })
+-    })
+-  }
+-
+-  private connectService(want: Want, context: common.UIAbilityContext, setup?: boolean): Promise<Connection> {
+-    return new Promise((resolve, reject) => {
+-      let id = -1
+-      id = this.context.connectServiceExtensionAbility(want, {
+-        onConnect: (elementName: bundleManager.ElementName, remote: rpc.RemoteObject) => {
+-          if (setup && globalState.state.setupParams && globalState.runState !== RunState.pending) {
+-            globalState.runState = RunState.stop
+-            this.handleQuickSetup(remote).then(() => {
+-              this.handleStart(remote).catch(() => {
+-                globalState.runState = RunState.stop
+-              })
+-            })
+-          }
+-          resolve({id, remote})
+-        },
+-        onDisconnect: (elementName: bundleManager.ElementName) => {
+-          this.connecting = undefined
+-          if (this.disconnecting) {
+-            this.disconnecting.finally(() => {
+-              if (this.unlock) {
+-                this.unlock()
+-                this.unlock = undefined
+-              }
+-              this.disconnecting = undefined
+-              this.connecting = this.connect()
+-            })
+-          } else {
+-            if (this.unlock) {
+-              this.unlock()
+-              this.unlock = undefined
+-            }
+-            if (globalState.runState === RunState.start) this.connecting = this.connect(true)
+-          }
+-        },
+-        onFailed: (code: number) => {
+-          this.connecting = undefined
+-          reject(new Error(`connectServiceExtensionAbility failed: ${code}`))
+-        },
++  private bind(): void {
++    if (this.disposed) return
++    const generation = ++this.generation
++    this.binding = this.binding.then(async (): Promise<void> => {
++      if (generation !== this.generation) return
++      const release = await this.lock.acquire(this.context.abilityInfo.name)
++      if (generation !== this.generation) {
++        release()
++        return
++      }
++      this.unlock = release
++      const want: Want = { bundleName: this.context.applicationInfo.name, abilityName: 'VpnExtAbility' }
++      this.connectionId = this.context.connectServiceExtensionAbility(want, {
++        onConnect: (_name: bundleManager.ElementName, _remote: rpc.RemoteObject) => {},
++        onDisconnect: (_name: bundleManager.ElementName) => this.bindingLost(generation),
++        onFailed: (_code: number) => this.bindingLost(generation),
+       } as common.ConnectOptions)
++    }).catch((err: Error) => {
++      this.bindingLost(generation)
++      console.log(`Widget VPN binding ended: ${err.message}`)
+     })
+   }
+
+-  private disconnect(): Promise<void> {
+-    if (!this.unlock) this.lock.revoke(this.context.abilityInfo.name)
+-
+-    if (this.connecting) {
+-      return this.connecting.then((connection: Connection) => {
+-        if (!this.disconnecting) this.disconnecting = this.context.disconnectServiceExtensionAbility(connection.id)
+-        return this.disconnecting
+-      })
+-    } else {
+-      if (this.unlock) {
+-        this.unlock()
+-        this.unlock = undefined
+-      }
+-      return Promise.resolve()
+-    }
++  private bindingLost(generation: number): void {
++    if (generation !== this.generation) return
++    this.connectionId = -1
++    this.unlock?.()
++    this.unlock = undefined
+   }
+
+-  private handleQuickSetup(remote: rpc.RemoteObject): Promise<rpc.RequestResult> {
+-    const initParams = { 'home-dir': this.context.getApplicationContext().filesDir, 'version': deviceInfo.sdkApiVersion } as Record<string, string|number>
+-    const setupParams = globalState.state.setupParams
+-    const callbackStub = new CallbackStub('quickSetup', (data: string | Uint8Array) => { console.log(`Call quickSetup <= ${data}`) })
+-    return this.sender.send(remote, RPCType.quickSetup, JSON.stringify(setupParams), (send: rpc.MessageSequence) => {
+-      send.writeString(JSON.stringify(initParams))
+-      send.writeRemoteObject(callbackStub)
+-    })
+-  }
+-
+-  private handleStart(remote: rpc.RemoteObject): Promise<rpc.RequestResult> {
+-    globalState.runState = RunState.pending
+-    const options = globalState.state?.vpnOptions ?? new VpnOptions()
+-    const resultStub = new ResultStub('handleStart', (runTime: number) => {
+-      globalState.runTime = runTime
+-      globalState.runState = runTime !== 0 ? RunState.start : RunState.stop
+-    })
+-    return this.sender.send(remote, RPCType.startService, JSON.stringify(options), (send: rpc.MessageSequence) => {
+-      send.writeLong(globalState.runTime)
+-      send.writeRemoteObject(resultStub)
+-    })
++  private yieldBinding(): void {
++    this.generation++
++    this.lock.revoke(this.context.abilityInfo.name)
++    const id = this.connectionId
++    const release = this.unlock
++    this.connectionId = -1
++    this.unlock = undefined
++    this.binding = this.binding.then(async (): Promise<void> => {
++      try {
++        if (id >= 0) await this.context.disconnectServiceExtensionAbility(id)
++      } finally {
++        release?.()
++      }
++    }).catch((err: Error) => console.error(`Widget disconnect failed: ${err.message}`))
++    this.bind()
+   }
+ }
+diff --git a/ohos/entry/src/main/ets/extensionAbility/VpnExtAbility.ets b/ohos/entry/src/main/ets/extensionAbility/VpnExtAbility.ets
+index e62786a89d36f512befbfa34a94593791022b0c6..40daba3cfb21c57c4ff017d48fabd63097889d9a 100644
+--- a/ohos/entry/src/main/ets/extensionAbility/VpnExtAbility.ets
++++ b/ohos/entry/src/main/ets/extensionAbility/VpnExtAbility.ets
+@@ -52,12 +52,10 @@ export class ServiceStub extends rpc.RemoteObject {
+
+   onRemoteMessageRequest(code: number, send: rpc.MessageSequence, reply: rpc.MessageSequence, option: rpc.MessageOption): boolean | Promise<boolean> {
+     if (code === RPCType.initCore) {
+-      this.parent.handleInitCore(reply)
+-      return true
++      return this.parent.handleInitCore(reply).then(() => true)
+     } else if (code === RPCType.openFrameSession) {
+       const remote = send.readRemoteObject() as rpc.RemoteObject
+-      this.parent.handleOpenFrameSession(remote, reply)
+-      return true
++      return this.parent.handleOpenFrameSession(remote, reply).then(() => true)
+     } else if (code === RPCType.sendFrame) {
+       try {
+         const bytes = this.reader.readBytes(send)
+@@ -89,8 +87,7 @@ export class ServiceStub extends rpc.RemoteObject {
+       this.parent.handleStopService(remote)
+       return true
+     } else if (code === RPCType.getRunTime) {
+-      this.parent.handleGetRunTime(reply)
+-      return true
++      return this.parent.handleGetRunTime(reply).then(() => true)
+     } else if (code === RPCType.quickSetup) {
+       const setupParams = this.reader.read(send)
+       if (setupParams === null) return true
+@@ -107,36 +104,102 @@ export class ServiceStub extends rpc.RemoteObject {
+ export default class VpnExtAbility extends VpnExtensionAbility {
+   private service: ServiceStub | undefined
+   private vpnConnection: vpnExtension.VpnConnection | undefined
+-  private tunRunning: boolean = false
++  private predecessor: VpnExtAbility | undefined
++  private retiring: Promise<void> | undefined
++  private retired: boolean = false
++  private cleanupAttempts: number = 0
++  private static active: VpnExtAbility | undefined
++  private engineOwned: boolean = false
++  private osTunOwned: boolean = false
++  private coreTunOwned: boolean = false
++  private activeOptions: string = ''
++  private generation: number = 0
++  private settled: number = 0
++  private cleanupTimer: number = -1
++  private cleanupDelay: number = 1000
++  private networkRegistration: Promise<void> | undefined
+   private networkManager: NetworkManager | undefined
+   private runTime: number = 0
++  private transitions: Promise<void> = Promise.resolve()
++  private closing: boolean = false
+   private sender: ChunkedSender = new ChunkedSender()
+   private concord: ConcordClient = new ConcordClient()
+   private frameSessions: Map<number, BridgedSession> = new Map<number, BridgedSession>()
+
+   onCreate(want: Want): void {
++    this.predecessor = VpnExtAbility.active
++    this.predecessor?.onDestroy()
++    VpnExtAbility.active = this
+     try {
+       const diagPath = `${this.context.getApplicationContext().cacheDir}/vpn_diag.log`
+       initDiagnostics(diagPath)
+     } catch (_err) {
+     }
+-    this.concord.ensureStarted()
+     this.vpnConnection = vpnExtension.createVpnConnection(this.context)
+     this.networkManager = new NetworkManager()
+-    this.networkManager.subscribe(
++    this.waitForOwner().then(() => this.registerNetwork()).catch((err: Error) => {
++      console.error(`VPN network registration deferred: ${err.message}`)
++    })
++  }
++
++  private registerNetwork(): Promise<void> {
++    if (this.networkRegistration) return this.networkRegistration
++    const manager = this.networkManager
++    if (!manager || this.closing) return Promise.reject(new Error('Network monitor unavailable'))
++    this.networkRegistration = manager.subscribe(
+       (servers: string[], changed: boolean): Promise<void> => this.concord.updateNetwork(servers, changed),
+     ).catch((err: Error) => {
+-      console.log(`NetworkManager subscribe failed <= ${err.message ?? err}`)
++      this.networkRegistration = undefined
++      throw err
+     })
++    return this.networkRegistration
+   }
+
+   onDestroy(): void {
++    if (this.closing) return
++    this.closing = true
++    this.generation++
++    clearTimeout(this.cleanupTimer)
++    this.networkManager?.unsubscribe().catch((err: Error) => console.error(err.message))
+     this.closeAllFrameSessions()
+-    this.teardownTun().finally(() => {
++    this.retire().catch((err: Error) => console.error(`VPN retirement deferred: ${err.message}`))
++  }
++
++  private async releasePredecessor(): Promise<void> {
++    const previous = this.predecessor
++    if (previous) {
++      await previous.retire()
++      this.predecessor = undefined
++    }
++  }
++
++  private async waitForOwner(): Promise<void> {
++    await this.releasePredecessor()
++    if (this.closing) throw new Error('VPN extension destroyed')
++  }
++
++  // A failed retirement retains its handles. Any successor must retry it before using the core.
++  private retire(): Promise<void> {
++    if (this.retired) return Promise.resolve()
++    if (this.retiring) return this.retiring
++    this.retiring = this.transitions.then(async (): Promise<void> => {
++      await this.releasePredecessor()
++      await this.networkManager?.drain()
++      await this.teardown()
+       this.concord.close()
+-      this.networkManager?.unsubscribe().catch(() => {
+-      })
+-    })
++      this.retired = true
++      clearTimeout(this.cleanupTimer)
++      if (VpnExtAbility.active === this) VpnExtAbility.active = undefined
++    }).catch((err: Error) => {
++      if (++this.cleanupAttempts <= 3) {
++        clearTimeout(this.cleanupTimer)
++        this.cleanupTimer = setTimeout(() => {
++          this.retire().catch((error: Error) => console.error(error.message))
++        }, this.nextCleanupDelay())
++      }
++      throw err
++    }).finally(() => { this.retiring = undefined })
++    return this.retiring
+   }
+
+   onConnect(want: Want): rpc.RemoteObject {
+@@ -262,7 +325,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
+     const reply = rpc.MessageSequence.create()
+     options.setAsync(false)
+     send.writeLong(runTime)
+-    remote.sendMessageRequest(0, send, reply, options).finally(() => {
++    remote.sendMessageRequest(0, send, reply, options).catch((err: Error) => {
++      console.error(`VPN callback failed: ${err.message}`)
++    }).finally(() => {
+       send.reclaim()
+       reply.reclaim()
+     })
+@@ -279,12 +344,22 @@ export default class VpnExtAbility extends VpnExtensionAbility {
+     }
+   }
+
+-  handleInitCore(reply: rpc.MessageSequence): void {
+-    const started = this.concord.ensureStarted()
+-    reply.writeString(started ? '' : 'Concord core failed to start')
++  async handleInitCore(reply: rpc.MessageSequence): Promise<void> {
++    try {
++      await this.waitForOwner()
++      reply.writeString(this.concord.ensureStarted() ? '' : 'Concord core failed to start')
++    } catch (err) {
++      reply.writeString(`VPN initialization unavailable: ${err}`)
++    }
+   }
+
+-  handleOpenFrameSession(remote: rpc.RemoteObject, reply: rpc.MessageSequence): void {
++  async handleOpenFrameSession(remote: rpc.RemoteObject, reply: rpc.MessageSequence): Promise<void> {
++    try {
++      await this.waitForOwner()
++    } catch (_err) {
++      reply.writeLong(0)
++      return
++    }
+     if (!this.concord.ensureStarted()) {
+       reply.writeLong(0)
+       return
+@@ -305,7 +380,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
+   }
+
+   handleSendFrame(session: number, frame: Uint8Array, reply: rpc.MessageSequence): void {
+-    if (session <= 0) {
++    if (this.closing || !this.frameSessions.has(session)) {
+       reply.writeString(`ERR:vpn_session=${session},len=${frame.length}`)
+       return
+     }
+@@ -319,86 +394,162 @@ export default class VpnExtAbility extends VpnExtensionAbility {
+   }
+
+   handleCloseFrameSession(session: number): void {
+-    if (session <= 0) {
+-      return
+-    }
+-    this.frameSessions.delete(session)
++    if (!this.frameSessions.delete(session)) return
+     try {
+       closeSession(session)
+     } catch (_err) {
+     }
+   }
+
+-  private teardownTun(): Promise<void> {
+-    if (!this.tunRunning) {
+-      return Promise.resolve()
++  private async teardown(): Promise<void> {
++    this.runTime = -1
++    this.activeOptions = ''
++    if (this.coreTunOwned) {
++      await this.concord.stopTun()
++      this.coreTunOwned = false
+     }
+-    this.tunRunning = false
+-    return this.concord.stopTun().catch(() => {
+-    }).then((): Promise<void> => {
++    if (this.osTunOwned) {
+       const conn = this.vpnConnection
+-      if (!conn) {
+-        return Promise.resolve()
+-      }
+-      return conn.destroy().catch(() => {
++      if (!conn) throw new Error('Lost the VPN connection during teardown')
++      await conn.destroy()
++      this.osTunOwned = false
++    }
++    if (this.engineOwned) {
++      await this.concord.stopEngine()
++      this.engineOwned = false
++    }
++    this.runTime = 0
++    this.cleanupDelay = 1000
++  }
++
++  private nextCleanupDelay(): number {
++    const delay = this.cleanupDelay
++    this.cleanupDelay = Math.min(delay * 2, 30000)
++    return delay
++  }
++
++  private retryCleanup(generation: number): void {
++    if (this.closing || generation !== this.generation || this.runTime >= 0 || ++this.cleanupAttempts > 3) return
++    this.cleanupTimer = setTimeout(() => {
++      this.cleanupTimer = -1
++      this.transitions = this.transitions.then(async (): Promise<void> => {
++        if (this.closing || generation !== this.generation || this.runTime >= 0) return
++        try {
++          await this.teardown()
++        } catch (err) {
++          console.error(`VPN cleanup failed: ${err}`)
++          this.retryCleanup(generation)
++        }
+       })
+-    })
++    }, this.nextCleanupDelay())
+   }
+
+-  handleStartService(vpnOptions: VpnOptions, runTime: number, remote: rpc.RemoteObject): void {
+-    if (vpnOptions.enable) {
+-      const mtu = this.resolveMtu(vpnOptions.mtu)
+-      const vpnConfig = this.toVpnConfig(vpnOptions)
++  private checkStart(generation: number): void {
++    if (this.closing || generation !== this.generation) throw new Error('VPN start superseded')
++  }
+
+-      this.teardownTun().then(async (): Promise<number> => {
+-        await this.networkManager?.refresh()
++  private async startService(options: VpnOptions, previous: number, generation: number): Promise<void> {
++    this.checkStart(generation)
++    const encoded = JSON.stringify(options)
++    if (this.runTime > 0 && this.activeOptions === encoded) {
++      const running = await this.concord.engineRunning()
++      this.checkStart(generation)
++      if (running) return
++    }
++    await this.teardown()
++    this.checkStart(generation)
++    try {
++      if (options.enable) {
++        await this.registerNetwork()
++        this.checkStart(generation)
++        await this.networkManager!.refresh(true)
++        this.checkStart(generation)
++      }
++      this.engineOwned = true
++      await this.concord.startEngine(() => this.checkStart(generation))
++      this.checkStart(generation)
++      if (options.enable) {
+         const conn = this.vpnConnection
+-        if (!conn) {
+-          return Promise.reject(new Error('VpnConnection is unavailable'))
+-        }
+-        return conn.create(vpnConfig)
+-      }).then((fd: number) => this.concord.startTun(
+-        fd,
+-        (socketFd: number): Promise<boolean> => this.protect(socketFd),
+-        {
+-          mtu,
+-          address: this.toTunAddresses(vpnOptions),
+-          // Containers may ignore VpnConfig DNS. Concord matches this wildcard on both families at port 53.
++        if (!conn) throw new Error('VpnConnection is unavailable')
++        const config = this.toVpnConfig(options)
++        const fd = await conn.create(config)
++        this.osTunOwned = true
++        this.checkStart(generation)
++        this.coreTunOwned = true
++        await this.concord.startTun(fd, (socketFd: number): Promise<boolean> => this.protect(socketFd), {
++          mtu: this.resolveMtu(options.mtu),
++          address: this.toTunAddresses(options),
+           dns: [NET_ANY],
+-          congestionController: vpnOptions.congestionController ?? '',
+-        },
+-      )).then(() => {
+-        this.tunRunning = true
+-        this.runTime = runTime !== 0 ? runTime : Date.now()
+-      }).catch((err: Error) => {
+-        console.log(`Call startTun failed <= ${err.message ?? err}`)
+-        this.vpnConnection?.destroy().catch(() => {
+-        })
+-        this.tunRunning = false
+-        this.runTime = 0
+-      }).finally(() => {
+-        this.sendResult(remote, this.runTime)
+-      })
+-    } else {
+-      this.tunRunning = false
+-      this.runTime = runTime !== 0 ? runTime : Date.now()
+-      this.sendResult(remote, this.runTime)
++          congestionController: options.congestionController ?? '',
++        }, () => this.checkStart(generation))
++        this.checkStart(generation)
++      }
++      if (!await this.concord.engineRunning()) throw new Error('Concord engine failed to start')
++      this.checkStart(generation)
++      this.activeOptions = encoded
++      this.runTime = previous > 0 ? previous : Date.now()
++    } catch (err) {
++      await this.teardown()
++      throw err instanceof Error ? err : new Error(`${err}`)
+     }
+   }
+
++  private transition(remote: rpc.RemoteObject, action: (generation: number) => Promise<void>): void {
++    if (this.closing) {
++      this.sendResult(remote, -1)
++      return
++    }
++    clearTimeout(this.cleanupTimer)
++    this.cleanupAttempts = 0
++    const generation = ++this.generation
++    this.transitions = this.transitions.then(async (): Promise<void> => {
++      let success = false
++      try {
++        await this.waitForOwner()
++        await action(generation)
++        success = true
++      } catch (err) {
++        console.error(`VPN transition failed: ${err}`)
++        this.retryCleanup(generation)
++      }
++      this.settled = generation
++      if (!this.closing) {
++        const current = generation === this.generation
++        this.sendResult(remote, current && !this.predecessor && (success || this.runTime === 0) ? this.runTime : -1)
++      }
++    }).catch((err: Error) => console.error(`VPN reply failed: ${err.message}`))
++  }
++
++  handleStartService(options: VpnOptions, previous: number, remote: rpc.RemoteObject): void {
++    this.transition(remote, (generation: number) => this.startService(options, previous, generation))
++  }
++
+   handleStopService(remote: rpc.RemoteObject): void {
+-    this.teardownTun().finally(() => {
+-      this.runTime = 0
+-      this.sendResult(remote, this.runTime)
+-    })
++    this.transition(remote, () => this.teardown())
+   }
+
+-  handleGetRunTime(reply: rpc.MessageSequence): void {
+-    reply.writeLong(this.runTime)
++  async handleGetRunTime(reply: rpc.MessageSequence): Promise<void> {
++    const generation = this.generation
++    let observed = -1
++    try {
++      if (!this.closing && generation === this.settled && this.runTime >= 0) {
++        await this.waitForOwner()
++        const running = await this.concord.engineRunning()
++        if (!this.closing && generation === this.generation && running === (this.runTime > 0)) {
++          observed = this.runTime
++        }
++      }
++    } catch (err) {
++      console.error(`VPN runtime query failed: ${err}`)
++    }
++    reply.writeLong(observed)
+   }
+
+   handleQuickSetup(initParams: string, setupParams: string, remote: rpc.RemoteObject): void {
+-    this.concord.quickSetup(initParams, setupParams).then((err: string) => {
++    this.transitions = this.transitions.then(async (): Promise<string> => {
++      await this.waitForOwner()
++      return this.concord.quickSetup(initParams, setupParams)
++    }).then((err: string) => {
+       this.sendCallback(remote, err)
+     }).catch((err: Error) => {
+       this.sendCallback(remote, err.message ?? `${err}`)
+diff --git a/ohos/entry/src/main/ets/plugins/ServicePlugin.ets b/ohos/entry/src/main/ets/plugins/ServicePlugin.ets
+index 4fcaef4074b1bbe08593843df2b1f4b1b4cc52fb..db01f43ffcd9e2d0a926c7b663915d61e98a89b4 100644
+--- a/ohos/entry/src/main/ets/plugins/ServicePlugin.ets
++++ b/ohos/entry/src/main/ets/plugins/ServicePlugin.ets
+@@ -9,14 +9,21 @@ import {
+ import { ResultStub } from '../entryability/EntryAbility'
+ import { State, VpnOptions } from '../models/State'
+ import { publishEvent } from '../utils/Event'
++import NotificationManager from '../managers/NotificationManager'
+ import { globalState, RunState } from '../GlobalState'
+ import EntryAbility from '../entryability/EntryAbility'
+
+ export default class ServicePlugin implements FlutterPlugin, MethodCallHandler {
+   private parent: EntryAbility
+   private channel: MethodChannel | undefined
+-  private pending: ((runTime: number) => void) | undefined
+-  private runtimeRevision: number = 0
++  private submissions: Promise<void> = Promise.resolve()
++  private invalidate: (() => void) | undefined
++  private revision: number = 0
++  private observation: number = 0
++  private binding: number = 0
++  private retryTimer: number = -1
++  private outstanding: boolean = false
++  private refreshPending: (() => Promise<void>) | undefined
+
+   constructor(entryAbility: EntryAbility) {
+     this.parent = entryAbility
+@@ -34,6 +41,9 @@ export default class ServicePlugin implements FlutterPlugin, MethodCallHandler {
+   onDetachedFromEngine(binding: FlutterPluginBinding): void {
+     if (this.channel != null) {
+       this.channel.setMethodCallHandler(null)
++      this.channel = undefined
++      this.binding++
++      this.invalidateTransition()
+     }
+   }
+
+@@ -61,10 +71,10 @@ export default class ServicePlugin implements FlutterPlugin, MethodCallHandler {
+         this.syncState(call, result)
+         break
+       case 'start':
+-        this.transition(true, result)
++        this.transition(true, call.args as number, result)
+         break
+       case 'stop':
+-        this.transition(false, result)
++        this.transition(false, call.args as number, result)
+         break
+       case 'listUsage':
+         result.success([])
+@@ -85,12 +95,10 @@ export default class ServicePlugin implements FlutterPlugin, MethodCallHandler {
+
+   private initialize(result: MethodResult): void {
+     this.parent.setOnDisconnected((message: string) => {
+-      this.runtimeRevision++
+-      this.pending?.(0)
+-      globalState.runTime = 0
+-      globalState.runState = RunState.stop
++      this.binding++
++      this.invalidateTransition()
++      this.unknown()
+       this.channel?.invokeMethod('disconnected', message)
+-      publishEvent('SERVICE_STOP', '')
+     })
+     this.parent.handleInit().then((error: string) => {
+       if (error.length > 0) {
+@@ -108,13 +116,7 @@ export default class ServicePlugin implements FlutterPlugin, MethodCallHandler {
+   }
+
+   private shutdown(result: MethodResult): void {
+-    this.runtimeRevision++
+-    this.pending?.(0)
+-    this.parent.handleShutdown().finally(() => {
+-      globalState.runTime = 0
+-      globalState.runState = RunState.stop
+-      result.success(true)
+-    })
++    this.transition(false, 0, result, true)
+   }
+
+   private syncState(call: MethodCall, result: MethodResult): void {
+@@ -177,54 +179,169 @@ export default class ServicePlugin implements FlutterPlugin, MethodCallHandler {
+     result.success(null)
+   }
+
+-  private transition(running: boolean, result: MethodResult): void {
+-    if (this.pending) {
+-      result.success(false)
+-      return
+-    }
+-    this.runtimeRevision++
+-    const previous = globalState.runTime
+-    if (running === (previous !== 0)) {
+-      result.success(true)
+-      return
++  private invalidateTransition(): void {
++    this.revision++
++    this.outstanding = false
++    this.refreshPending = undefined
++    clearTimeout(this.retryTimer)
++    this.invalidate?.()
++    this.invalidate = undefined
++  }
++
++  private unknown(): void {
++    this.observation++
++    globalState.runTime = -1
++    globalState.runState = RunState.unknown
++  }
++
++  private record(runTime: number, stopRequested: boolean = false): void {
++    this.observation++
++    const previous = globalState.runState
++    globalState.runTime = runTime
++    globalState.runState = runTime > 0 ? RunState.start : RunState.stop
++    if (runTime === 0 && (stopRequested || previous !== RunState.stop)) {
++      const generation = NotificationManager.setRequested(false)
++      publishEvent('SERVICE_STOP', generation).catch((err: Error) => console.error(err.message))
+     }
++  }
++
++  private readRuntime(): Promise<number> {
++    return new Promise<number>((resolve) => {
++      const timer = setTimeout(() => resolve(-1), 15000)
++      this.parent.handleGetRunTime().then((value: number) => {
++        resolve(Number.isSafeInteger(value) && value >= 0 ? value : -1)
++      }).catch(() => resolve(-1)).finally(() => clearTimeout(timer))
++    })
++  }
++
++  private transition(running: boolean, serial: number, result: MethodResult, shutdown: boolean = false): void {
++    this.invalidateTransition()
++    const revision = this.revision
++    const binding = this.binding
++    this.outstanding = true
++    const options = globalState.state?.vpnOptions ?? new VpnOptions()
+     globalState.runState = RunState.pending
++    let answered = false
++    let settled = false
++    let reading = false
++    let submitted = false
+     let timer = -1
+-    const finish = (runTime: number): void => {
+-      if (this.pending !== finish) return
++    let attempts = 0
++    const current = (): boolean => revision === this.revision
++    const answer = (value: boolean): void => {
++      if (answered) return
++      answered = true
+       clearTimeout(timer)
+-      this.runtimeRevision++
+-      this.pending = undefined
+-      globalState.runTime = runTime
+-      globalState.runState = runTime === 0 ? RunState.stop : RunState.start
+-      result.success(running === (runTime !== 0))
++      result.success(value)
++    }
++    const uncertain = (): void => {
++      if (!current() || settled) return
++      this.unknown()
++      if (!answered) {
++        answered = true
++        clearTimeout(timer)
++        result.error('VPN_UNKNOWN', 'VPN runtime has not been confirmed', '')
++      }
++    }
++    this.invalidate = () => answer(false)
++    const observe = (value: number): void => {
++      if (!current() || settled || !Number.isSafeInteger(value) || value < 0) return
++      settled = true
++      this.outstanding = false
++      this.refreshPending = undefined
++      clearTimeout(this.retryTimer)
++      this.record(value, !running)
++      if (answered) {
++        const message = new Map<string, number>()
++        message.set('serial', serial)
++        message.set('runTime', value)
++        this.channel?.invokeMethod('vpnRuntime', message)
++      }
++      if (shutdown && value === 0) {
++        this.parent.handleShutdown().then(() => answer(true)).catch(() => answer(false))
++      } else {
++        answer(running === (value > 0))
++      }
++    }
++    const reconcile = async (): Promise<void> => {
++      if (!current() || settled || !submitted || reading) return
++      clearTimeout(this.retryTimer)
++      reading = true
++      const value = await this.readRuntime()
++      reading = false
++      if (!current() || settled) return
++      if (value >= 0) {
++        observe(value)
++      } else {
++        uncertain()
++        if (attempts < 3) {
++          this.retryTimer = setTimeout(() => { reconcile() }, 1000 * Math.pow(2, attempts++))
++        }
++      }
+     }
+-    this.pending = finish
++    this.refreshPending = reconcile
+     timer = setTimeout(() => {
+-      finish(previous)
+-      this.channel?.invokeMethod('disconnected', 'VpnExtAbility timed out')
+-    }, 15000)
+-    const callback = new ResultStub(running ? 'handleStart' : 'handleStop', finish)
+-    const request = running
+-      ? this.parent.handleStartService(globalState.state?.vpnOptions ?? new VpnOptions(), previous, callback)
+-      : this.parent.handleStopService(callback)
+-    request.catch((err: Error) => {
+-      console.log(`VPN transition failed: ${err.message}`)
+-      finish(previous)
++      uncertain()
++      reconcile()
++    }, 45000)
++    const callback = new ResultStub(running ? 'handleStart' : 'handleStop', (value: number) => {
++      if (!current() || settled) return
++      submitted = true
++      if (value >= 0) observe(value)
++      else {
++        uncertain()
++        reconcile()
++      }
++    })
++    this.submissions = this.submissions.then(async (): Promise<void> => {
++      if (binding !== this.binding || (running && !current())) return
++      try {
++        const res = running
++          ? await this.parent.handleStartService(options, 0, callback)
++          : await this.parent.handleStopService(callback)
++        if (res.errCode !== 0) throw new Error(`VPN IPC refused: ${res.errCode}`)
++        submitted = true
++        if (answered && !settled) reconcile()
++      } catch (err) {
++        if (!current() || settled) return
++        submitted = true
++        uncertain()
++        reconcile()
++      }
+     })
+   }
+
+   private getRunTime(result: MethodResult): void {
+-    const revision = this.runtimeRevision
+-    this.parent.handleGetRunTime().then((runTime: number) => {
+-      if (!this.pending && revision === this.runtimeRevision) {
+-        globalState.runTime = runTime
+-        globalState.runState = runTime === 0 ? RunState.stop : RunState.start
++    const revision = this.revision
++    const observation = this.observation
++    if (this.outstanding && globalState.runState === RunState.unknown && this.refreshPending) {
++      this.refreshPending().then(() => {
++        if (!this.outstanding && revision === this.revision && globalState.runTime >= 0) {
++          result.success(globalState.runTime)
++        } else {
++          result.error('VPN_UNKNOWN', 'VPN transition unresolved', '')
++        }
++      })
++      return
++    }
++    if (this.outstanding) {
++      result.error('VPN_UNKNOWN', 'VPN transition pending', '')
++      return
++    }
++    this.readRuntime().then((value: number) => {
++      if (revision !== this.revision || observation !== this.observation) {
++        if (globalState.runState === RunState.start || globalState.runState === RunState.stop) {
++          result.success(globalState.runTime)
++        } else {
++          result.error('VPN_UNKNOWN', 'VPN observation superseded', '')
++        }
++      } else if (value < 0) {
++        this.unknown()
++        result.error('VPN_UNKNOWN', 'VPN runtime unavailable', '')
++      } else {
++        this.record(value)
++        result.success(value)
+       }
+-    }).catch((err: Error) => {
+-      console.log(`Get VPN runtime failed: ${err.message}`)
+-    }).finally(() => {
+-      result.success(globalState.runTime)
+     })
+   }
+ }
+diff --git a/ohos/entry/src/main/ets/utils/ConcordClient.ets b/ohos/entry/src/main/ets/utils/ConcordClient.ets
+index 4a35473fde39c92a06e6acaf005b21f20f3173dd..5c599fc65a0213836a791588caa47cfe913ac339 100644
+--- a/ohos/entry/src/main/ets/utils/ConcordClient.ets
++++ b/ohos/entry/src/main/ets/utils/ConcordClient.ets
+@@ -59,6 +59,29 @@ interface TunStartParams {
+   congestionController?: string
+ }
+
++interface EngineStateReply {
++  snapshot?: EngineSnapshot
++}
++
++interface EngineSnapshot {
++  state?: string
++  faults?: EngineFault[]
++}
++
++interface EngineFault {
++  service?: string
++}
++
++interface CancelParams {
++  id: number
++}
++
++interface CancelNotification {
++  jsonrpc: string
++  method: string
++  params: CancelParams
++}
++
+ interface HelloProtocol {
+   min: number
+   max: number
+@@ -128,7 +151,7 @@ export class ConcordClient {
+       await this.dispatch(opened, 'core.hello', params, STARTUP_RPC_TIMEOUT_MS)
+       return opened
+     } catch (err) {
+-      this.dropSession(err instanceof Error ? err : new Error(`${err}`))
++      if (this.session === opened) this.dropSession(err instanceof Error ? err : new Error(`${err}`))
+       throw err instanceof Error ? err : new Error(`${err}`)
+     }
+   }
+@@ -155,7 +178,11 @@ export class ConcordClient {
+       entry.reject(new Error(this.formatRpcError(message.error)))
+       return
+     }
+-    entry.resolve(message.result ?? null)
++    if (message.result === undefined || message.result === null) {
++      entry.reject(new Error('Concord reply missing result'))
++      return
++    }
++    entry.resolve(message.result)
+   }
+
+   private formatRpcError(error: RpcError): string {
+@@ -208,10 +235,13 @@ export class ConcordClient {
+         accepted = false
+       }
+       if (!accepted) {
+-        this.pending.delete(id)
+-        clearTimeout(timer)
+-        this.dropSession(new Error(`Concord session refused ${method}`))
+-        reject(new Error(`Concord core refused ${method}`))
++        const error = new Error(`Concord core refused ${method}`)
++        if (session === this.session) this.dropSession(error)
++        else {
++          this.pending.delete(id)
++          clearTimeout(timer)
++          reject(error)
++        }
+       }
+     })
+   }
+@@ -221,6 +251,39 @@ export class ConcordClient {
+     return this.dispatch(active, method, params, timeoutMs)
+   }
+
++  async engineRunning(): Promise<boolean> {
++    const session = await this.ensureReady()
++    const id = this.nextId
++    try {
++      const reply = await this.dispatch(session, 'engine.state', undefined, STARTUP_RPC_TIMEOUT_MS) as EngineStateReply
++      const state = reply.snapshot?.state
++      if (state === 'running') {
++        const fault = reply.snapshot?.faults?.[0]
++        if (fault) {
++          throw new Error(`Concord reports a service fault: ${fault.service}`)
++        }
++        return true
++      }
++      if (state === 'created' || state === 'initialized' || state === 'configured') return false
++      throw new Error('Concord engine state unavailable')
++    } finally {
++      const cancel: CancelNotification = { jsonrpc: '2.0', method: '$/cancel', params: { id } }
++      if (this.session === session) {
++        try { sendFrame(session, this.encoder.encodeInto(JSON.stringify(cancel))) } catch (_err) {}
++      }
++    }
++  }
++
++  async startEngine(check: () => void): Promise<void> {
++    const session = await this.ensureReady()
++    check()
++    await this.dispatch(session, 'engine.start', undefined, RPC_TIMEOUT_MS)
++  }
++
++  async stopEngine(): Promise<void> {
++    await this.call('engine.stop')
++  }
++
+   forceGC(): void {
+     if (this.releasing || this.session === 0) {
+       return
+@@ -243,43 +306,35 @@ export class ConcordClient {
+     fd: number,
+     protect: (socketFd: number) => Promise<boolean>,
+     options: TunStartConfig,
++    check: () => void,
+   ): Promise<void> {
+     if (!this.ensureStarted()) {
+       throw new Error('Concord core is not running')
+     }
+     const session = await this.ensureReady()
++    check()
+     if (setPlatformHost(protect) !== 0) {
+       throw new Error('Concord failed to register VPN socket protection')
+     }
+-    try {
+-      const handle = adoptFd(fd)
+-      if (handle <= 0) {
+-        throw new Error('Concord core failed to adopt TUN descriptor')
+-      }
+-      const params: TunStartParams = {
+-        source: { kind: 'inherited', handle },
+-        mtu: options.mtu,
+-        address: options.address,
+-        dns: options.dns,
+-      }
+-      if (options.congestionController && options.congestionController.length > 0) {
+-        params.congestionController = options.congestionController
+-      }
+-      await this.dispatch(session, 'tun.start', params, RPC_TIMEOUT_MS)
+-    } catch (err) {
+-      setPlatformHost(null)
+-      throw err instanceof Error ? err : new Error(`${err}`)
++    const handle = adoptFd(fd)
++    if (handle <= 0) {
++      throw new Error('Concord core failed to adopt TUN descriptor')
++    }
++    const params: TunStartParams = {
++      source: { kind: 'inherited', handle },
++      mtu: options.mtu,
++      address: options.address,
++      dns: options.dns,
+     }
++    if (options.congestionController && options.congestionController.length > 0) {
++      params.congestionController = options.congestionController
++    }
++    await this.dispatch(session, 'tun.start', params, RPC_TIMEOUT_MS)
+   }
+
+   async stopTun(): Promise<void> {
+-    try {
+-      await this.call('tun.stop')
+-    } catch (err) {
+-      console.log(`Call tun.stop failed <= ${err instanceof Error ? err.message : err}`)
+-    } finally {
+-      setPlatformHost(null)
+-    }
++    await this.call('tun.stop')
++    if (setPlatformHost(null) !== 0) throw new Error('Failed to release VPN socket protection')
+   }
+
+   async quickSetup(initParamsJson: string, setupParamsJson: string): Promise<string> {
+diff --git a/ohos/entry/src/main/ets/utils/Lock.ets b/ohos/entry/src/main/ets/utils/Lock.ets
+index 5ccf96aafddfb8956abb0a998d621b4ee546e6d5..f65826dd940490aa9da5cbd4fae817c9e574571a 100644
+--- a/ohos/entry/src/main/ets/utils/Lock.ets
++++ b/ohos/entry/src/main/ets/utils/Lock.ets
+@@ -1,9 +1,14 @@
++interface LockWaiter {
++  grant: () => void
++  cancel: () => void
++}
++
+ export class Lock {
+   private locked: boolean = false
+-  private waiters: Map<string, () => void> = new Map()
++  private waiters: Map<string, LockWaiter> = new Map()
+
+   acquire(name: string): Promise<() => void> {
+-    return new Promise<() => void>((resolve: (release: () => void) => void) => {
++    return new Promise<() => void>((resolve, reject) => {
+       const release = (): void => {
+         const next = this.waiters.keys().next()
+         if (next.done) {
+@@ -11,12 +16,16 @@ export class Lock {
+           return
+         }
+         const nextName = next.value
+-        const grant = this.waiters.get(nextName)
++        const waiter = this.waiters.get(nextName)
+         this.waiters.delete(nextName)
+-        if (grant !== undefined) grant()
++        waiter?.grant()
+       }
+       if (this.locked) {
+-        this.waiters.set(name, () => resolve(release))
++        this.revoke(name)
++        this.waiters.set(name, {
++          grant: () => resolve(release),
++          cancel: () => reject(new Error('VPN binding request withdrawn')),
++        })
+       } else {
+         this.locked = true
+         resolve(release)
+@@ -25,6 +34,7 @@ export class Lock {
+   }
+
+   revoke(name: string): void {
++    this.waiters.get(name)?.cancel()
+     this.waiters.delete(name)
+   }
+
+diff --git a/ohos/tests/vpn.test.cjs b/ohos/tests/vpn.test.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..815bafc90533fc6707c371098df70b590f132751
+--- /dev/null
++++ b/ohos/tests/vpn.test.cjs
+@@ -0,0 +1,264 @@
++const { stripTypeScriptTypes } = require('node:module')
++const { readFileSync } = require('node:fs')
++const path = require('node:path')
++const assert = require('node:assert/strict')
++const { test } = require('node:test')
++
++const source = process.env.FLCLASH_ETS_SOURCE || path.join(__dirname, '../entry/src/main/ets')
++function load(file, name, env = {}) {
++  const code = readFileSync(path.join(source, file + '.ets'), 'utf8')
++    .replace(/^import [^']*'[^']+'\r?$/gm, '').replace(/export (default )?/g, '')
++  return Function(...Object.keys(env), stripTypeScriptTypes(code, { mode: 'transform' }) +
++    '\nreturn ' + name)(...Object.values(env))
++}
++const quiet = { error() {}, log() {}, warn() {} }
++const tick = () => new Promise(setImmediate)
++function gate() {
++  let resolve, reject
++  const pending = new Promise((ok, no) => { resolve = ok; reject = no })
++  return { pending, resolve, reject }
++}
++function vpn() {
++  const calls = [], timers = new Map()
++  let id = 0
++  const Ability = load('extensionAbility/VpnExtAbility', 'VpnExtAbility', {
++    rpc: { RemoteObject: class {} }, ChunkedSender: class {}, ConcordClient: class {},
++    VpnExtensionAbility: class {}, console: quiet,
++    setTimeout: f => { timers.set(++id, f); return id }, clearTimeout: key => timers.delete(key),
++  })
++  const run = new Ability()
++  run.vpnConnection = {
++    create: async () => { calls.push('create'); return 3 },
++    destroy: async () => { calls.push('destroy') },
++  }
++  run.networkManager = { subscribe: async () => {}, refresh: async ack => assert.equal(ack, true),
++    unsubscribe: async () => {}, drain: async () => {} }
++  run.concord = {
++    startEngine: async () => calls.push('listen'), stopEngine: async () => calls.push('unlisten'),
++    startTun: async () => calls.push('start'), stopTun: async () => calls.push('stop'),
++    close: () => calls.push('close'),
++    engineRunning: async () => run.engineOwned,
++  }
++  run.toVpnConfig = () => ({})
++  run.toTunAddresses = () => []
++  run.sendResult = (callback, data) => callback(data)
++  const start = (time = 12, enable = true) => new Promise(resolve =>
++    run.handleStartService({ enable }, time, resolve))
++  const stop = () => new Promise(resolve => run.handleStopService(resolve))
++  const query = () => new Promise(resolve => run.handleGetRunTime({ writeLong: resolve }))
++  return { run, calls, timers, start, stop, query }
++}
++test('a rejected core stop retains the active TUN and fences a replacement', async () => {
++  const x = vpn()
++  await x.start()
++  const normal = x.run.concord.stopTun
++  x.run.concord.stopTun = async () => { x.calls.push('stop-failed'); throw Error('stop') }
++  assert.equal(await x.stop(), -1)
++  assert.equal(await x.query(), -1)
++  assert.equal(await x.start(15), -1)
++  assert.equal(x.calls.filter(c => c === 'create').length, 1)
++  assert.ok(!x.calls.includes('destroy'))
++  x.run.concord.stopTun = normal
++  assert.equal(await x.stop(), 0)
++  assert.equal(await x.start(25), 25)
++})
++test('OS destroy failure retries only the remaining owned resources', async () => {
++  const x = vpn()
++  await x.start()
++  const normal = x.run.vpnConnection.destroy
++  x.run.vpnConnection.destroy = async () => { x.calls.push('destroy-failed'); throw Error('destroy') }
++  assert.equal(await x.stop(), -1)
++  assert.equal(await x.start(), -1)
++  assert.equal(x.calls.filter(c => c === 'create').length, 1)
++  assert.equal(x.calls.filter(c => c === 'stop').length, 1)
++  x.run.vpnConnection.destroy = normal
++  assert.equal(await x.stop(), 0)
++  assert.equal(await x.query(), 0)
++})
++test('failed start whose rollback fails preserves debt until cleanup succeeds', async () => {
++  const x = vpn()
++  const start = x.run.concord.startTun, destroy = x.run.vpnConnection.destroy
++  x.run.concord.startTun = async () => { throw Error('start') }
++  x.run.vpnConnection.destroy = async () => { throw Error('destroy') }
++  assert.equal(await x.start(), -1)
++  assert.equal(await x.query(), -1)
++  x.run.concord.startTun = start
++  assert.equal(await x.start(29), -1)
++  assert.equal(x.calls.filter(c => c === 'create').length, 1)
++  x.run.vpnConnection.destroy = destroy
++  assert.equal(await x.start(29), 29)
++  assert.equal(await x.stop(), 0)
++})
++test('destroy during create reclaims late fd without handing it to Concord', async () => {
++  const x = vpn(), create = gate()
++  x.run.vpnConnection.create = () => { x.calls.push('create'); return create.pending }
++  void x.start()
++  await tick()
++  x.run.onDestroy()
++  create.resolve(19)
++  await x.run.retire()
++  assert.deepEqual(x.calls, ['listen', 'create', 'destroy', 'unlisten', 'close'])
++})
++test('a late core start is compensated before the next run is established', async () => {
++  const x = vpn(), core = gate()
++  const normal = x.run.concord.startTun
++  x.run.concord.startTun = () => { x.calls.push('start'); return core.pending }
++  const first = x.start(7)
++  await tick()
++  const stop = x.stop(), next = x.start(9)
++  assert.equal(await x.query(), -1)
++  x.run.concord.startTun = normal
++  core.resolve()
++  assert.ok((await first) <= 0)
++  await stop
++  assert.equal(await next, 9)
++  assert.deepEqual(x.calls, ['listen','create','start','stop','destroy','unlisten','listen','create','start'])
++  assert.equal(await x.stop(), 0)
++})
++test('proxy mode starts listeners only and releases the previous tunnel', async () => {
++  const x = vpn()
++  assert.equal(await x.start(), 12)
++  assert.equal(await x.start(15, false), 15)
++  assert.deepEqual(x.calls, ['listen','create','start','stop','destroy','unlisten','listen'])
++  assert.equal(await x.stop(), 0)
++})
++function plugin() {
++  const RunState = { start: 0, pending: 1, stop: 2, unknown: 3 }
++  const state = { runTime: -1, runState: RunState.unknown }
++  const calls = [], events = [], timers = new Map()
++  let id = 0, serial = 0
++  const parent = {
++    setOnDisconnected: f => { parent.lost = f },
++    handleInit: async () => '',
++    handleShutdown: async () => { calls.push('shutdown') },
++    handleGetRunTime: async () => -1,
++    handleStartService: async (_options, _previous, callback) => { calls.push(callback); return {errCode: 0} },
++    handleStopService: async callback => { calls.push(callback); return {errCode: 0} },
++  }
++  const Plugin = load('plugins/ServicePlugin', 'ServicePlugin', {
++    RunState, globalState: state, VpnOptions: class {}, console: quiet,
++    ResultStub: class { constructor(op, finish) { this.op = op; this.finish = finish } },
++    NotificationManager: { setRequested: () => 'stop-generation' },
++    publishEvent: async (name, arg) => events.push([name,arg]),
++    setTimeout: (f, ms) => {timers.set(++id, [f, ms]); return id},
++    clearTimeout: i => timers.delete(i),
++  })
++  const service = new Plugin(parent)
++  service.channel = { invokeMethod: (name, args) => events.push([name,args instanceof Map ? Object.fromEntries(args) : args]) }
++  const request = method => {
++    const result = []
++    service.onMethodCall({method, args: ++serial}, {
++      success: v => result.push(v), error: code => result.push(code),
++    })
++    return result
++  }
++  const expire = async ms => {
++    const match = [...timers].find(([, [, time]]) => time === ms)
++    assert.ok(match, 'timer ' + ms)
++    timers.delete(match[0]); match[1][0](); await tick()
++  }
++  return { service, calls, events, state, parent, request, expire, timers, RunState }
++}
++test('timeout leaves a late start unknown until a matching observation arrives', async () => {
++  const x = plugin(), first = x.request('start')
++  await tick(); await x.expire(45000)
++  assert.deepEqual(first, ['VPN_UNKNOWN'])
++  assert.equal(x.state.runState, x.RunState.unknown)
++  const unknown = x.request('getRunTime'); await tick()
++  assert.deepEqual(unknown, ['VPN_UNKNOWN'])
++  x.calls[0].finish(71)
++  assert.deepEqual(x.events, [['vpnRuntime', {serial:1, runTime:71}]])
++  assert.equal(x.state.runTime, 71)
++  assert.equal(x.timers.size, 0)
++})
++test('timeout of stop converges on a later stopped snapshot when its callback is lost', async () => {
++  const x = plugin(), start = x.request('start')
++  await tick(); x.calls[0].finish(12)
++  assert.deepEqual(start,[true])
++  const stop = x.request('stop')
++  await tick(); await x.expire(45000)
++  assert.deepEqual(stop, ['VPN_UNKNOWN'])
++  assert.equal(x.state.runState, x.RunState.unknown)
++  x.parent.handleGetRunTime = async () => 0
++  await x.expire(1000)
++  assert.equal(x.state.runState, x.RunState.stop)
++  assert.deepEqual(x.events, [['SERVICE_STOP','stop-generation'],['vpnRuntime',{serial:2,runTime:0}]])
++  assert.equal(x.timers.size, 0)
++})
++test('late old callbacks and stale runtime reads cannot change a replacement session', async () => {
++  const x = plugin(), slow = gate()
++  x.parent.handleGetRunTime = () => slow.pending
++  const firstRead = x.request('getRunTime')
++  const first = x.request('start')
++  await tick(); await x.expire(45000)
++  const stop = x.request('stop'), next = x.request('start')
++  await tick()
++  assert.deepEqual(x.calls.map(c => c.op), ['handleStart','handleStop','handleStart'])
++  x.calls[2].finish(43); x.calls[1].finish(0); x.calls[0].finish(33); slow.resolve(0)
++  await tick()
++  assert.deepEqual(first, ['VPN_UNKNOWN'])
++  assert.deepEqual(stop, [false]); assert.deepEqual(next, [true])
++  assert.deepEqual(firstRead, [43]); assert.equal(x.state.runTime, 43)
++  assert.deepEqual(x.events, [])
++})
++test('a real disconnect invalidates queued IPC and marks actual state unknown', async () => {
++  const x = plugin()
++  x.request('init'); await tick()
++  const pending = x.request('start')
++  x.parent.lost('gone')
++  await tick()
++  assert.deepEqual(pending,[false]); assert.deepEqual(x.calls,[])
++  assert.equal(x.state.runState, x.RunState.unknown)
++  x.parent.handleGetRunTime = async () => {throw Error('offline')}
++  const read = x.request('getRunTime'); await tick()
++  assert.deepEqual(read,['VPN_UNKNOWN'])
++  assert.deepEqual(x.events,[['disconnected','gone']])
++})
++test('shutdown waits for a real stop and drops stale start completion', async () => {
++  const x = plugin(), first = x.request('start')
++  await tick()
++  const end = x.request('shutdown'); await tick()
++  x.calls[0].finish(10)
++  assert.deepEqual(first,[false]); assert.deepEqual(end,[])
++  x.calls[1].finish(0); await tick()
++  assert.equal(x.calls[2],'shutdown'); assert.deepEqual(end,[true])
++})
++test('manual start-stop-start before the first callback preserves the stop barrier', async () => {
++  const x = plugin(), first = x.request('start')
++  await tick(); x.calls[0].finish(11)
++  const stop = x.request('stop'), second = x.request('start')
++  await tick()
++  assert.deepEqual(x.calls.map(c=>c.op),['handleStart','handleStop','handleStart'])
++  x.calls[2].finish(22); x.calls[1].finish(0); x.calls[0].finish(0)
++  assert.deepEqual(first,[true]); assert.deepEqual(stop,[false]); assert.deepEqual(second,[true])
++  assert.equal(x.state.runTime,22)
++})
++test('a 15-second query timeout preserves unknown and a stale query reply is discarded', async () => {
++  const x = plugin(), slow = gate()
++  x.parent.handleGetRunTime = () => slow.pending
++  const read = x.request('getRunTime')
++  await x.expire(15000)
++  assert.deepEqual(read,['VPN_UNKNOWN'])
++  assert.equal(x.state.runState,x.RunState.unknown)
++  slow.resolve(999); await tick()
++  assert.equal(x.state.runState,x.RunState.unknown)
++})
++test('late OS cleanup is retried after the caller has gone', async () => {
++  const x = vpn()
++  await x.start()
++  const normal = x.run.vpnConnection.destroy
++  x.run.vpnConnection.destroy = async () => { throw Error('temporary') }
++  assert.equal(await x.stop(), -1)
++  x.run.vpnConnection.destroy = normal
++  assert.equal(x.timers.size, 1)
++  const retry = [...x.timers.values()][0]
++  retry(); await x.run.transitions
++  assert.equal(await x.query(), 0)
++  assert.equal(x.calls.filter(c => c === 'stop').length,1)
++})
++test('network snapshot refusal prevents listener and TUN creation', async () => {
++  const x = vpn()
++  x.run.networkManager.refresh = async () => {throw Error('no network ACK')}
++  assert.equal(await x.start(),0)
++  assert.deepEqual(x.calls,[])
++})
+diff --git a/test/providers/ohos_recovery_test.dart b/test/providers/ohos_recovery_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..52b1f0849e89764f85a266fefeba1e415a3357d0
+--- /dev/null
++++ b/test/providers/ohos_recovery_test.dart
+@@ -0,0 +1,138 @@
++import 'dart:async';
++
++import 'package:fl_clash/core/api/channels/ohos_channel.dart';
++import 'package:fl_clash/providers/actions/ohos_recovery.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++void main() {
++  late OhosRecovery recovery;
++  late int starts;
++  late bool eligible;
++  void crash() =>
++      recovery.lost(confirmed: true, unexpected: true, allowed: true);
++  void show({bool succeeds = false}) {
++    recovery.foreground(
++      eligible: () => eligible,
++      restart: (current) async {
++        starts++;
++        return current() && succeeds;
++      },
++    );
++  }
++
++  setUp(() {
++    recovery = OhosRecovery();
++    starts = 0;
++    eligible = true;
++  });
++
++  testWidgets('no startup, timeout, manual or excluded recovery', (tester) async {
++    recovery.lost(confirmed: false, unexpected: true, allowed: true);
++    show();
++    recovery.lost(confirmed: true, unexpected: false, allowed: true);
++    show();
++    recovery.lost(confirmed: true, unexpected: true, allowed: false);
++    show();
++    crash();
++    recovery.cancel();
++    show();
++    expect(starts, 0);
++  });
++
++  testWidgets('merge foreground changes and bound failed launches', (tester) async {
++    crash();
++    eligible = false;
++    show();
++    expect(starts, 0);
++    eligible = true;
++    show();
++    show();
++    await tester.pump();
++    show();
++    await tester.pump(const Duration(seconds: 3));
++    expect(starts, 2);
++    await tester.pump(const Duration(seconds: 12));
++    crash();
++    show();
++    expect(starts, 3);
++    expect(recovery.pending, isFalse);
++  });
++
++  testWidgets('pause or excluded SSID cancels a cooldown', (tester) async {
++    crash();
++    show();
++    await tester.pump();
++    eligible = false;
++    recovery.cancel();
++    await tester.pump(const Duration(minutes: 1));
++    eligible = true;
++    show();
++    expect(starts, 1);
++  });
++
++  testWidgets('stop invalidates a pending restart and late success', (tester) async {
++    final result = Completer<bool>();
++    late bool Function() valid;
++    crash();
++    recovery.foreground(
++      eligible: () => true,
++      restart: (current) {
++        valid = current;
++        return result.future;
++      },
++    );
++    expect(recovery.busy, isTrue);
++    recovery.cancel();
++    expect(valid(), isFalse);
++    result.complete(true);
++    await tester.pump();
++    show();
++    expect(recovery.busy, isFalse);
++    expect(starts, 0);
++  });
++
++  testWidgets('stable session resets budget and stop clears it', (tester) async {
++    crash();
++    show(succeeds: true);
++    await tester.pump();
++    crash();
++    show(succeeds: true);
++    expect(starts, 1);
++    await tester.pump(const Duration(seconds: 3));
++    await tester.pump(const Duration(seconds: 120));
++    crash();
++    show(succeeds: true);
++    await tester.pump();
++    expect(starts, 3);
++    recovery.cancel();
++    show();
++    expect(starts, 3);
++  });
++
++  test('only loss of an established extension qualifies', () async {
++    final stale = Completer<int>();
++    final closed = <int>[];
++    var calls = 0;
++    const lost = OhosExtensionDisconnected('extension disconnected');
++    final channel = OhosRpcFrameChannel(
++      openSession: () => ++calls == 1 ? stale.future : Future.value(calls),
++      sendFrame: (_, _) async => true,
++      closeSession: (id) async { closed.add(id); },
++    );
++    channel.connect();
++    channel.disconnect(lost);
++    expect(channel.extensionLost, isFalse);
++    channel.connect();
++    await channel.waitUntilConnected(const Duration(seconds: 1));
++    stale.complete(1);
++    await Future<void>.delayed(Duration.zero);
++    expect(closed, [1]);
++    channel.disconnect(TimeoutException('RPC'));
++    expect(channel.extensionLost, isFalse);
++    channel.connect();
++    await channel.waitUntilConnected(const Duration(seconds: 1));
++    channel.disconnect(lost);
++    expect(channel.extensionLost, isTrue);
++    await channel.close();
++  });
++}
+diff --git a/test/providers/setup_ohos_test.dart b/test/providers/setup_ohos_test.dart
+new file mode 100644
+index 0000000000000000000000000000000000000000..e6d8529cccd0b7e1e38bb4e8febc3f13231b020c
+--- /dev/null
++++ b/test/providers/setup_ohos_test.dart
+@@ -0,0 +1,58 @@
++import 'package:fl_clash/core/api/errors.dart';
++import 'package:fl_clash/plugins/service.dart';
++import 'package:fl_clash/providers/actions/setup_ohos.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:mocktail/mocktail.dart';
++
++class _Service extends Mock implements Service {}
++
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++  late _Service service;
++  setUp(() {
++    service = _Service();
++  });
++
++  test('OHOS confirms the timestamp and stops after acknowledgement', () async {
++    when(service.ohosStart).thenAnswer((_) async => true);
++    when(service.ohosGetRunTime).thenAnswer((_) async => 12345);
++    when(service.ohosStop).thenAnswer((_) async => true);
++    final start = await startOhosRun(service);
++    expect(start.millisecondsSinceEpoch, 12345);
++    verify(service.ohosGetRunTime).called(1);
++    await stopOhosRun(service);
++    verify(service.ohosStop).called(1);
++  });
++
++  test('OHOS refused start skips the time query', () async {
++    when(service.ohosStart).thenAnswer((_) async => false);
++    await expectLater(
++      startOhosRun(service),
++      throwsA(isA<CoreMethodException>()),
++    );
++    verifyNever(service.ohosGetRunTime);
++  });
++
++  test('OHOS zero runtime rejects startup', () async {
++    when(service.ohosStart).thenAnswer((_) async => true);
++    when(service.ohosGetRunTime).thenAnswer((_) async => 0);
++    await expectLater(
++      startOhosRun(service),
++      throwsA(isA<CoreMethodException>()),
++    );
++  });
++
++  test('OHOS transport error remains distinguishable from stopped', () async {
++    when(service.ohosStart).thenThrow(StateError('not connected'));
++    await expectLater(startOhosRun(service), throwsStateError);
++  });
++
++  test('OHOS refused stop is surfaced', () async {
++    when(service.ohosStop).thenAnswer((_) async => false);
++    await expectLater(
++      stopOhosRun(service),
++      throwsA(isA<CoreMethodException>()),
++    );
++    verify(service.ohosStop).called(1);
++  });
++}

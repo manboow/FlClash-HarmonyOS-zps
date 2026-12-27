@@ -1,0 +1,1054 @@
+diff --git a/ohos/entry/src/main/ets/managers/NotificationManager.ets b/ohos/entry/src/main/ets/managers/NotificationManager.ets
+index a61e06c88f91d75d14a0b158ce35a97c13b09022..6edbbbca4765cdc672609840bda083cf089cc171 100644
+--- a/ohos/entry/src/main/ets/managers/NotificationManager.ets
++++ b/ohos/entry/src/main/ets/managers/NotificationManager.ets
+@@ -1,76 +1,323 @@
+ import { common, wantAgent, WantAgent } from '@kit.AbilityKit'
+ import { backgroundTaskManager } from '@kit.BackgroundTasksKit'
+-import { commonEventManager } from '@kit.BasicServicesKit'
+-import { Lock } from '../utils/Lock'
+-import { globalState, RunState } from '../GlobalState'
+
+-export default class NotificationManager {
+-  private context: common.UIAbilityContext
+-  private subscriber: commonEventManager.CommonEventSubscriber
+-  private unlock: (() => void) | undefined
+-  private get lock(): Lock {
+-    if (!AppStorage.has('notification_lock')) AppStorage.setOrCreate('notification_lock', new Lock())
+-    return AppStorage.get('notification_lock') as Lock
+-  }
++const TASK_MODE = 'taskKeeping'
++const STOP_RETRY_DELAYS: number[] = [250, 1000, 3000]
++const STORAGE_KEY = 'continuous_task_coordinator'
+
+-  constructor(context: common.UIAbilityContext) {
++enum TaskPhase {
++  requested,
++  starting,
++  active,
++  stopping,
++  unknown
++}
++
++class ContinuousTask {
++  readonly owner: number
++  readonly context: common.UIAbilityContext
++  readonly generation: number
++  phase: TaskPhase = TaskPhase.requested
++  id: number | undefined
++  listener: ((info: backgroundTaskManager.ContinuousTaskCancelInfo) => void) | undefined
++  readonly earlyCancellations: Set<number> = new Set<number>()
++  absenceConfirmed: boolean = false
++  stopAttempts: number = 0
++  retryTimer: number | undefined
++
++  constructor(owner: number, context: common.UIAbilityContext, generation: number) {
++    this.owner = owner
+     this.context = context
+-    this.subscriber = commonEventManager.createSubscriberSync({
+-      events: ['SERVICE_START', 'SERVICE_STOP']
+-    } as commonEventManager.CommonEventSubscribeInfo)
++    this.generation = generation
+   }
++}
+
+-  subscribe(): Promise<void> {
+-    return this.lock.acquire(this.context.abilityInfo.name).then((unlock: () => void) => {
+-      this.unlock = unlock
+-      if (globalState.runState === RunState.start) this.startContinuousTask()
+-      return commonEventManager.subscribeToEvent(this.subscriber, (commonEventData: commonEventManager.CommonEventData) => {
+-        if (commonEventData.event === 'SERVICE_START') {
+-          this.startContinuousTask()
+-        } else if (commonEventData.event === 'SERVICE_STOP') {
+-          this.stopContinuousTask()
+-        }
++class ContinuousTaskCoordinator {
++  private owners: Map<number, common.UIAbilityContext> = new Map<number, common.UIAbilityContext>()
++  private nextOwner: number = 0
++  private generation: number = 0
++  private requested: boolean = false
++  private runTime: number | undefined
++  private suppressed: boolean = false
++  private task: ContinuousTask | undefined
++  private pending: Promise<void> = Promise.resolve()
++  private scheduled: boolean = false
++
++  allocateOwner(): number {
++    return ++this.nextOwner
++  }
++
++  register(owner: number, context: common.UIAbilityContext): Promise<void> {
++    if (this.owners.has(owner)) return this.pending
++    this.owners.set(owner, context)
++    return this.schedule()
++  }
++
++  unregister(owner: number): Promise<void> {
++    if (!this.owners.delete(owner)) return Promise.resolve()
++    if (this.owners.size === 0) this.updateRequested(false)
++    return this.schedule()
++  }
++
++  setRequested(value: boolean): string {
++    if (!value) {
++      this.runTime = undefined
++      this.suppressed = false
++    }
++    return this.applyIntent(value)
++  }
++
++  requestFromOwner(owner: number, value: boolean, runTime: number): string | undefined {
++    if (!this.owners.has(owner)) return undefined
++    if (!value) {
++      if (runTime === 0) return this.setRequested(false)
++      this.suppressed = true
++      return this.applyIntent(false)
++    }
++    if (!Number.isSafeInteger(runTime) || runTime <= 0) return undefined
++    if (runTime === this.runTime) {
++      if (this.suppressed) return undefined
++    } else {
++      this.runTime = runTime
++      this.suppressed = false
++      if (this.requested) this.generation++
++      this.retryExhaustedStop()
++    }
++    return this.applyIntent(true)
++  }
++
++  private applyIntent(value: boolean): string {
++    if (this.updateRequested(value)) this.retryExhaustedStop()
++    this.schedule()
++    return `${this.generation}`
++  }
++
++  isCurrentStop(owner: number, generation: string | undefined): boolean {
++    return this.owners.has(owner) && !this.requested && generation === `${this.generation}`
++  }
++
++  private updateRequested(value: boolean): boolean {
++    if (value === this.requested) return false
++    this.requested = value
++    this.generation++
++    return true
++  }
++
++  private isRequested(task: ContinuousTask): boolean {
++    return this.requested && this.generation === task.generation && this.owners.has(task.owner)
++  }
++
++  private cancelRequest(task: ContinuousTask): void {
++    if (this.generation === task.generation) {
++      this.suppressed = true
++      this.updateRequested(false)
++    }
++  }
++
++  private retryExhaustedStop(): void {
++    const task = this.task
++    if (task?.phase === TaskPhase.unknown && task.stopAttempts > STOP_RETRY_DELAYS.length) {
++      task.stopAttempts = 0
++    }
++  }
++
++  private schedule(): Promise<void> {
++    if (!this.scheduled) {
++      this.scheduled = true
++      this.pending = this.pending.then(() => {
++        this.scheduled = false
++        return this.reconcile()
+       }).catch((err: Error) => {
+-        if (this.unlock) {
+-          this.unlock()
+-          this.unlock = undefined
+-        }
+-        throw err
++        console.error(`Background task reconciliation failed: ${err.message ?? err}`)
+       })
+-    })
++    }
++    return this.pending
+   }
+
+-  unsubscribe(): Promise<void> {
+-    commonEventManager.unsubscribe(this.subscriber)
+-    if (this.unlock) {
+-      this.unlock()
+-      this.unlock = undefined
+-    } else {
+-      this.lock.revoke(this.context.abilityInfo.name)
++  private async reconcile(): Promise<void> {
++    const task = this.task
++    if (task) {
++      if (task.phase === TaskPhase.active && this.isRequested(task)) return
++      if (!await this.stopTask(task)) return
+     }
+-    return Promise.resolve()
++    if (!this.requested) return
++
++    const next = this.owners.keys().next()
++    if (next.done) return
++    const context = this.owners.get(next.value)
++    if (context) await this.startTask(new ContinuousTask(next.value, context, this.generation))
+   }
+
+-  private startContinuousTask(): Promise<void> {
++  private async startTask(task: ContinuousTask): Promise<void> {
++    this.task = task
+     const wantAgentInfo: wantAgent.WantAgentInfo = {
+       wants: [{
+-        bundleName: this.context.applicationInfo.name,
++        bundleName: task.context.applicationInfo.name,
+         abilityName: 'EntryAbility',
+       }],
+       actionType: wantAgent.OperationType.START_ABILITY,
+       requestCode: 0,
+       actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+     }
+-    return wantAgent.getWantAgent(wantAgentInfo).then((wantAgentObj: WantAgent) => {
+-      backgroundTaskManager.on('continuousTaskCancel', (cancelInfo: backgroundTaskManager.ContinuousTaskCancelInfo) => {
+-        if (this.unlock) setTimeout(() => this.startContinuousTask(), 1000)
++    try {
++      const notificationAgent: WantAgent = await wantAgent.getWantAgent(wantAgentInfo)
++      if (!this.isRequested(task)) {
++        this.releaseTask(task)
++        return
++      }
++
++      const listener = (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
++        this.handleCancellation(task, info.id)
++      }
++      backgroundTaskManager.on('continuousTaskCancel', listener)
++      task.listener = listener
++      task.phase = TaskPhase.starting
++      const notification = await backgroundTaskManager.startBackgroundRunning(task.context, [TASK_MODE], notificationAgent)
++      const issuedId = notification.continuousTaskId
++      const id = issuedId !== undefined && issuedId >= 0 ? issuedId : await this.findTaskId(task)
++      if (id !== undefined && id >= 0) {
++        task.id = id
++        if (task.earlyCancellations.has(id)) this.cancelRequest(task)
++      } else {
++        this.cancelRequest(task)
++        console.warn('Background task grant omitted its continuous task ID')
++      }
++    } catch (err) {
++      if (this.isRequested(task)) this.cancelRequest(task)
++      console.error(`Background task start failed: ${(err as Error).message ?? err}`)
++      if (task.phase === TaskPhase.requested) {
++        this.releaseTask(task)
++        return
++      }
++    }
++    task.earlyCancellations.clear()
++
++    if (this.isRequested(task)) {
++      task.phase = TaskPhase.active
++    } else {
++      await this.stopTask(task)
++    }
++  }
++
++  private handleCancellation(task: ContinuousTask, id: number): void {
++    if (this.task !== task) return
++    if (task.phase === TaskPhase.starting) {
++      task.earlyCancellations.add(id)
++      return
++    }
++    if (task.id === undefined || task.id !== id) return
++    if (task.phase === TaskPhase.active) {
++      this.cancelRequest(task)
++      console.warn('Continuous task cancelled by system or user')
++    }
++    task.absenceConfirmed = true
++    this.schedule()
++  }
++
++  private async stopTask(task: ContinuousTask): Promise<boolean> {
++    if (task.absenceConfirmed) {
++      this.releaseTask(task)
++      return true
++    }
++    if (task.retryTimer !== undefined || task.stopAttempts > STOP_RETRY_DELAYS.length) return false
++
++    task.phase = TaskPhase.stopping
++    task.stopAttempts++
++    try {
++      await backgroundTaskManager.stopBackgroundRunning(task.context)
++    } catch (err) {
++      console.warn(`Background task stop failed: ${(err as Error).message ?? err}`)
++      const absent = task.absenceConfirmed || await this.confirmAbsent(task)
++      if (!absent && !task.absenceConfirmed) {
++        task.phase = TaskPhase.unknown
++        this.scheduleStopRetry(task)
++        return false
++      }
++    }
++    this.releaseTask(task)
++    return true
++  }
++
++  private matchesAbility(task: ContinuousTask, info: backgroundTaskManager.ContinuousTaskInfo): boolean {
++    return info.abilityName === task.context.abilityInfo.name && info.backgroundModes.includes(TASK_MODE)
++  }
++
++  private async findTaskId(task: ContinuousTask): Promise<number | undefined> {
++    const tasks = await backgroundTaskManager.getAllContinuousTasks(task.context, true)
++    const matches = tasks.filter((info: backgroundTaskManager.ContinuousTaskInfo) => this.matchesAbility(task, info))
++    return matches.length === 1 ? matches[0].continuousTaskId : undefined
++  }
++
++  private async confirmAbsent(task: ContinuousTask): Promise<boolean> {
++    try {
++      const tasks = await backgroundTaskManager.getAllContinuousTasks(task.context, true)
++      return !tasks.some((info: backgroundTaskManager.ContinuousTaskInfo) => {
++        if (task.id !== undefined) return info.continuousTaskId === task.id
++        return this.matchesAbility(task, info)
+       })
+-      return backgroundTaskManager.startBackgroundRunning(this.context, backgroundTaskManager.BackgroundMode.TASK_KEEPING, wantAgentObj)
+-    })
++    } catch (err) {
++      console.warn(`Background task status query failed: ${(err as Error).message ?? err}`)
++      return false
++    }
++  }
++
++  private scheduleStopRetry(task: ContinuousTask): void {
++    if (task.stopAttempts > STOP_RETRY_DELAYS.length) return
++    task.retryTimer = setTimeout(() => {
++      task.retryTimer = undefined
++      this.schedule()
++    }, STOP_RETRY_DELAYS[task.stopAttempts - 1])
++  }
++
++  private releaseTask(task: ContinuousTask): void {
++    this.task = undefined
++    if (task.retryTimer !== undefined) clearTimeout(task.retryTimer)
++    if (task.listener) {
++      try {
++        backgroundTaskManager.off('continuousTaskCancel', task.listener)
++      } catch (err) {
++        console.warn(`Background task listener cleanup failed: ${(err as Error).message ?? err}`)
++      }
++    }
++  }
++}
++
++function getCoordinator(): ContinuousTaskCoordinator {
++  if (!AppStorage.has(STORAGE_KEY)) AppStorage.setOrCreate(STORAGE_KEY, new ContinuousTaskCoordinator())
++  return AppStorage.get<ContinuousTaskCoordinator>(STORAGE_KEY) as ContinuousTaskCoordinator
++}
++
++export default class NotificationManager {
++  private readonly context: common.UIAbilityContext
++  private readonly coordinator: ContinuousTaskCoordinator
++  private readonly owner: number
++  private disposed: boolean = false
++
++  constructor(context: common.UIAbilityContext) {
++    this.context = context
++    this.coordinator = getCoordinator()
++    this.owner = this.coordinator.allocateOwner()
++  }
++
++  static setRequested(running: boolean): string {
++    return getCoordinator().setRequested(running)
++  }
++
++  subscribe(): Promise<void> {
++    if (this.disposed) return Promise.resolve()
++    return this.coordinator.register(this.owner, this.context)
++  }
++
++  unsubscribe(): Promise<void> {
++    this.disposed = true
++    return this.coordinator.unregister(this.owner)
++  }
++
++  request(running: boolean, runTime: number): string | undefined {
++    return this.coordinator.requestFromOwner(this.owner, running, runTime)
+   }
+
+-  private stopContinuousTask(): Promise<void> {
+-    backgroundTaskManager.off('continuousTaskCancel')
+-    return backgroundTaskManager.stopBackgroundRunning(this.context)
++  isCurrentStop(generation: string | undefined): boolean {
++    return this.coordinator.isCurrentStop(this.owner, generation)
+   }
+-}
+\ No newline at end of file
++}
+diff --git a/ohos/entry/src/main/ets/plugins/AppPlugin.ets b/ohos/entry/src/main/ets/plugins/AppPlugin.ets
+index 4f6d714dc024ddb269cfa3e372ef6d35a2757987..9df8eb667d59a29be3c1903e9f87ab5a6ac39305 100644
+--- a/ohos/entry/src/main/ets/plugins/AppPlugin.ets
++++ b/ohos/entry/src/main/ets/plugins/AppPlugin.ets
+@@ -15,7 +15,7 @@ import { connection } from '@kit.NetworkKit'
+ import certificateManager from '@ohos.security.certManager'
+ import { publishEvent } from '../utils/Event'
+ import { openFormManager } from '../utils/Form'
+-import { globalState } from '../GlobalState'
++import { globalState, RunState } from '../GlobalState'
+ import EntryAbility from '../entryability/EntryAbility'
+
+ export default class AppPlugin implements FlutterPlugin, MethodCallHandler {
+@@ -337,14 +337,24 @@ export default class AppPlugin implements FlutterPlugin, MethodCallHandler {
+         result.success(this.parent.didCrashOnPreviousExecution())
+         break
+       case 'setBackgroundRunning': {
+-        const running = (call.args as Map<string, boolean>).get('value') as boolean
++        const running = (call.args as Map<string, boolean> | undefined)?.get('value')
++        if (typeof running !== 'boolean' || (running && globalState.runState !== RunState.start)) {
++          result.success(false)
++          break
++        }
++        const generation = this.parent.requestBackgroundRunning(running, globalState.runTime)
++        if (generation === undefined) {
++          result.success(false)
++          break
++        }
+         if (running) {
+           if (globalState.excludeFromRecent && !globalState.excludeState) {
+             openFormManager(this.parent.context.applicationInfo.name)
+           }
+-          publishEvent('SERVICE_START', '')
+-        } else {
+-          publishEvent('SERVICE_STOP', '')
++        } else if (globalState.runState === RunState.stop) {
++          publishEvent('SERVICE_STOP', generation).catch((err: Error) => {
++            console.warn(`Service stop event failed: ${err.message ?? err}`)
++          })
+         }
+         result.success(true)
+         break
+diff --git a/ohos/tests/background.test.cjs b/ohos/tests/background.test.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..876c943d6550add86921f051aa910ee9fee028ee
+--- /dev/null
++++ b/ohos/tests/background.test.cjs
+@@ -0,0 +1,627 @@
++const assert = require('node:assert/strict')
++const { readFileSync } = require('node:fs')
++const { stripTypeScriptTypes } = require('node:module')
++const { resolve } = require('node:path')
++const { test } = require('node:test')
++
++const root = resolve(process.env.FLCLASH_OHOS_TEST_SOURCE || resolve(__dirname, '../..'), 'ohos/entry/src/main/ets')
++const flush = () => new Promise(setImmediate)
++
++function load(file, name, bindings = {}) {
++  const source = readFileSync(resolve(root, `${file}.ets`), 'utf8')
++    .replace(/^import\b[\s\S]*?from '[^']+'\r?$/gm, '')
++    .replace(/^export (?:default )?/gm, '')
++  const code = stripTypeScriptTypes(source, { mode: 'transform' })
++  return Function(...Object.keys(bindings), `${code}\nreturn ${name}`)(...Object.values(bindings))
++}
++
++function deferred() {
++  let resolve
++  let reject
++  const promise = new Promise((done, fail) => {
++    resolve = done
++    reject = fail
++  })
++  return { promise, resolve, reject }
++}
++
++function fixture() {
++  const RunState = { start: 0, pending: 1, stop: 2, unknown: 3 }
++  const globalState = { runState: RunState.stop, runTime: 0, excludeFromRecent: false, excludeState: false }
++  const storage = new Map()
++  const listeners = new Set()
++  const subscribers = new Map()
++  const tasks = new Map()
++  const timers = new Map()
++  const broadcasts = []
++  const terminations = []
++  const forms = []
++  const calls = []
++  let peak = 0
++  let nextTask = 0
++  let nextTimer = 0
++  let waitingForWant = null
++  let nextGrant = null
++  let nextStop = null
++  let failStop = false
++  let failQuery = false
++  let reportTaskId = true
++  let nextRunTime = 100
++
++  const commonEventManager = {
++    createSubscriberSync: info => info,
++    subscribeToEvent: async (info, callback) => { subscribers.set(info, callback) },
++    unsubscribe: info => { subscribers.delete(info) },
++  }
++  function deliver({ event, data }) {
++    for (const [info, callback] of subscribers) {
++      if (info.events.includes(event)) callback({ event, data })
++    }
++  }
++  let holdBroadcasts = false
++  const publishEvent = async (event, data) => {
++    if (holdBroadcasts) broadcasts.push({ event, data })
++    else deliver({ event, data })
++  }
++
++  const backgroundTaskManager = {
++    BackgroundMode: { TASK_KEEPING: 9 },
++    on: (_event, callback) => { listeners.add(callback) },
++    off: (_event, callback) => {
++      if (callback) listeners.delete(callback)
++      else listeners.clear()
++    },
++    startBackgroundRunning: async (context) => {
++      const id = ++nextTask
++      calls.push(['start', context.label, id])
++      if (nextGrant) {
++        const grant = nextGrant
++        nextGrant = null
++        await grant.promise
++      }
++      tasks.set(id, { continuousTaskId: id, abilityName: context.abilityInfo.name, backgroundModes: ['taskKeeping'], context })
++      peak = Math.max(peak, tasks.size)
++      return reportTaskId ? { continuousTaskId: id } : {}
++    },
++    stopBackgroundRunning: async (context) => {
++      calls.push(['stop', context.label])
++      if (nextStop) {
++        const stop = nextStop
++        nextStop = null
++        await stop.promise
++      }
++      if (failStop) throw Error('Stop failed')
++      for (const [id, task] of tasks) {
++        if (task.context === context) tasks.delete(id)
++      }
++    },
++    getAllContinuousTasks: async (_context, includeSuspended) => {
++      assert.equal(includeSuspended, true)
++      if (failQuery) throw Error('Query failed')
++      return [...tasks.values()]
++    },
++  }
++  const AppStorage = {
++    has: key => storage.has(key),
++    get: key => storage.get(key),
++    setOrCreate: (key, value) => storage.set(key, value),
++  }
++  const wantAgent = {
++    OperationType: {},
++    WantAgentFlags: {},
++    getWantAgent: async () => {
++      if (waitingForWant) {
++        const request = waitingForWant
++        waitingForWant = null
++        await request.promise
++      }
++      return {}
++    },
++  }
++  const console = { log() {}, warn() {}, error() {} }
++  const Lock = load('utils/Lock', 'Lock')
++  const NotificationManager = load('managers/NotificationManager', 'NotificationManager', {
++    AppStorage, Lock, commonEventManager, globalState, RunState, wantAgent, backgroundTaskManager, console,
++    setTimeout: (fn, delay) => {
++      const id = ++nextTimer
++      timers.set(id, { fn, delay })
++      return id
++    },
++    clearTimeout: id => timers.delete(id),
++  })
++
++  class UIAbility {
++    onCreate() {}
++    onDestroy() {}
++  }
++
++  const bindings = {
++    AppStorage, Lock, NotificationManager, commonEventManager, publishEvent, globalState, RunState, console, UIAbility,
++    FlutterAbility: UIAbility,
++    vpnExtension: { startVpnExtensionAbility: async () => {} },
++    rpc: { RemoteObject: class {} },
++    ChunkedSender: class {},
++    LinkPlugin: class { pushLink() {} },
++    hiAppEvent: { addWatcher() {}, domain: {}, event: {} },
++    openFormManager: bundle => forms.push(bundle),
++  }
++  const EntryAbility = load('entryability/EntryAbility', 'EntryAbility', bindings)
++  const TempAbility = load('entryability/TempAbility', 'TempAbility', bindings)
++  const AppPlugin = load('plugins/AppPlugin', 'AppPlugin', bindings)
++
++  function context(abilityName, label) {
++    return {
++      label,
++      applicationInfo: { name: 'app' },
++      abilityInfo: { name: abilityName },
++      connectServiceExtensionAbility: (_want, options) => {
++        queueMicrotask(() => options.onConnect({ abilityName: 'VpnExtAbility' }, {}))
++        return 1
++      },
++      disconnectServiceExtensionAbility: async () => {},
++      terminateSelf: async () => { terminations.push(label) },
++    }
++  }
++
++  function addEntry(label = 'entry') {
++    const ability = new EntryAbility()
++    ability.context = context('EntryAbility', label)
++    ability.onCreate({}, {})
++    const plugin = new AppPlugin(ability)
++    return {
++      ability,
++      request: (running, state = running ? RunState.start : RunState.stop) => {
++        globalState.runState = state
++        if (state === RunState.stop) globalState.runTime = 0
++        if (state === RunState.start && globalState.runTime <= 0) globalState.runTime = ++nextRunTime
++        const results = []
++        plugin.onMethodCall({ method: 'setBackgroundRunning', args: new Map([['value', running]]) }, {
++          success: ok => results.push(ok),
++        })
++        assert.equal(results.length, 1)
++        return results[0]
++      },
++      destroy: () => ability.onDestroy(),
++    }
++  }
++
++  function addTemp(label = 'temp') {
++    globalState.excludeFromRecent = true
++    const ability = new TempAbility()
++    ability.context = context('TempAbility', label)
++    ability.onCreate()
++    return { destroy: () => ability.onDestroy() }
++  }
++
++  function cancel(id) {
++    tasks.delete(id)
++    for (const callback of [...listeners]) callback({ id })
++  }
++
++  async function tick(delay) {
++    assert.equal(timers.size, 1)
++    const [id, timer] = timers.entries().next().value
++    assert.equal(timer.delay, delay)
++    timers.delete(id)
++    timer.fn()
++    await flush()
++  }
++
++  return {
++    addEntry, addTemp, calls, listeners, tasks, timers, broadcasts, terminations, forms, tick, cancel, deliver,
++    RunState, globalState,
++    peak: () => peak,
++    delayWant: () => (waitingForWant = deferred()),
++    delayGrant: () => (nextGrant = deferred()).resolve,
++    delayStop: () => (nextStop = deferred()).resolve,
++    failStops: value => { failStop = value },
++    failQueries: value => { failQuery = value },
++    omitTaskId: () => { reportTaskId = false },
++    holdBroadcasts: () => { holdBroadcasts = true },
++  }
++}
++
++test('duplicate start requests and a second ability keep one continuous task', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  await flush()
++  assert.equal(app.request(true), true)
++  assert.equal(app.request(true), true)
++  world.addTemp()
++  await flush()
++
++  assert.deepEqual(world.calls, [['start', 'entry', 1]])
++  assert.equal(world.peak(), 1)
++})
++
++test('stop during WantAgent preparation prevents the native start', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  await flush()
++  const want = world.delayWant()
++  app.request(true)
++  await flush()
++  app.request(false)
++  want.resolve()
++  await flush()
++
++  assert.deepEqual(world.calls, [])
++  assert.equal(world.listeners.size, 0)
++})
++
++test('a replacement can start if the disposed owner’s WantAgent request rejects', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  await flush()
++  const want = world.delayWant()
++  app.request(true)
++  await flush()
++  world.addTemp()
++  app.destroy()
++  want.reject(Error('Ability destroyed'))
++  await flush()
++
++  assert.deepEqual(world.calls, [['start', 'temp', 1]])
++})
++
++test('explicit stop during a delayed native start compensates for the late grant', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  await flush()
++  const grant = world.delayGrant()
++  app.request(true)
++  await flush()
++  app.request(false)
++  grant()
++  await flush()
++
++  assert.deepEqual(world.calls, [['start', 'entry', 1], ['stop', 'entry']])
++  assert.equal(world.tasks.size, 0)
++  assert.equal(world.listeners.size, 0)
++})
++
++test('stop followed by a fresh start still cleans up the old in-flight grant', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  await flush()
++  const grant = world.delayGrant()
++  app.request(true)
++  await flush()
++  app.request(false)
++  app.request(true)
++  grant()
++  await flush()
++
++  assert.deepEqual(world.calls, [['start', 'entry', 1], ['stop', 'entry'], ['start', 'entry', 2]])
++  assert.deepEqual([...world.tasks.keys()], [2])
++  assert.equal(world.peak(), 1)
++})
++
++test('a matching system cancellation before the start result clears intent and compensates', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  await flush()
++  const grant = world.delayGrant()
++  app.request(true)
++  await flush()
++  world.cancel(1)
++  grant()
++  await flush()
++
++  assert.deepEqual(world.calls, [['start', 'entry', 1], ['stop', 'entry']])
++  assert.equal(world.tasks.size, 0)
++  assert.equal(world.timers.size, 0)
++})
++
++test('an unrelated cancellation arriving before the grant does not cancel it', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  await flush()
++  const grant = world.delayGrant()
++  app.request(true)
++  await flush()
++  world.cancel(90)
++  grant()
++  await flush()
++  app.request(true)
++  await flush()
++
++  assert.deepEqual(world.calls, [['start', 'entry', 1]])
++  assert.deepEqual([...world.tasks.keys()], [1])
++})
++
++test('system cancellation after the grant survives ability takeover and stale start broadcasts', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  await flush()
++  app.request(true)
++  world.addTemp()
++  await flush()
++  world.cancel(1)
++  world.deliver({ event: 'SERVICE_START', data: '' })
++  app.destroy()
++  await flush()
++
++  assert.deepEqual(world.calls, [['start', 'entry', 1]])
++  assert.equal(world.tasks.size, 0)
++  assert.equal(world.listeners.size, 0)
++  const next = world.addEntry()
++  await flush()
++  next.request(false)
++  next.request(true)
++  await flush()
++  assert.deepEqual(world.calls.at(-1), ['start', 'temp', 2])
++})
++
++test('a late cancellation for the old stopped task preserves a new request', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  await flush()
++  app.request(true)
++  await flush()
++  const completeStop = world.delayStop()
++  app.request(false)
++  await flush()
++  app.request(true)
++  world.cancel(1)
++  await flush()
++  assert.deepEqual(world.calls, [['start', 'entry', 1], ['stop', 'entry']])
++
++  completeStop()
++  await flush()
++  assert.deepEqual(world.calls.at(-1), ['start', 'entry', 2])
++  assert.deepEqual([...world.tasks.keys()], [2])
++})
++
++test('a stop failure keeps the listener and owner until a bounded retry succeeds', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  await flush()
++  app.request(true)
++  world.addTemp()
++  await flush()
++  const [listener] = world.listeners
++
++  world.failStops(true)
++  app.destroy()
++  await flush()
++  assert.deepEqual(world.calls, [['start', 'entry', 1], ['stop', 'entry']])
++  assert.deepEqual([...world.listeners], [listener])
++  assert.deepEqual([...world.tasks.keys()], [1])
++
++  world.failStops(false)
++  await world.tick(250)
++  assert.deepEqual(world.calls, [
++    ['start', 'entry', 1], ['stop', 'entry'], ['stop', 'entry'], ['start', 'temp', 2],
++  ])
++  assert.equal(world.peak(), 1)
++  assert.equal(world.listeners.has(listener), false)
++})
++
++test('system cancellation after a failed explicit stop clears the retry without reapplying', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  await flush()
++  app.request(true)
++  await flush()
++  world.failStops(true)
++  app.request(false)
++  await flush()
++  assert.equal(world.timers.size, 1)
++  assert.equal(world.listeners.size, 1)
++
++  world.cancel(1)
++  await flush()
++  assert.deepEqual(world.calls, [['start', 'entry', 1], ['stop', 'entry']])
++  assert.equal(world.timers.size, 0)
++  assert.equal(world.listeners.size, 0)
++})
++
++test('exhausted retries retain ownership until OS cancellation confirms absence', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  await flush()
++  app.request(true)
++  world.addTemp()
++  await flush()
++  world.failStops(true)
++  world.failQueries(true)
++  app.destroy()
++  await flush()
++  for (const delay of [250, 1000, 3000]) await world.tick(delay)
++
++  assert.equal(world.timers.size, 0)
++  assert.equal(world.calls.filter(([action]) => action === 'stop').length, 4)
++  assert.equal(world.calls.filter(([action]) => action === 'start').length, 1)
++  assert.equal(world.listeners.size, 1)
++  world.cancel(1)
++  await flush()
++
++  assert.deepEqual(world.calls.at(-1), ['start', 'temp', 2])
++  assert.deepEqual([...world.tasks.keys()], [2])
++})
++
++test('a failed stop can release ownership once the task query confirms absence', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  await flush()
++  app.request(true)
++  world.addTemp()
++  await flush()
++  world.failStops(true)
++  world.tasks.delete(1)
++  app.destroy()
++  await flush()
++
++  assert.deepEqual(world.calls, [['start', 'entry', 1], ['stop', 'entry'], ['start', 'temp', 2]])
++  assert.equal(world.timers.size, 0)
++})
++
++test('disposal with a delayed grant cleans up and discards the last owner’s intent', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  await flush()
++  const grant = world.delayGrant()
++  app.request(true)
++  await flush()
++  app.destroy()
++  world.addEntry('replacement')
++  grant()
++  await flush()
++
++  assert.deepEqual(world.calls, [['start', 'entry', 1], ['stop', 'entry']])
++  assert.equal(world.tasks.size, 0)
++  assert.equal(app.request(true), false)
++})
++
++test('same-name registrations can take over after an intervening instance is disposed', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  await flush()
++  app.request(true)
++  await flush()
++  const discarded = world.addEntry('discarded')
++  world.addEntry('replacement')
++  discarded.destroy()
++  app.destroy()
++  await flush()
++
++  assert.deepEqual(world.calls, [['start', 'entry', 1], ['stop', 'entry'], ['start', 'replacement', 2]])
++  assert.equal(world.peak(), 1)
++})
++
++test('cleanup removes only its listener and ignores callbacks for old task IDs and owners', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  const unrelated = () => {}
++  world.listeners.add(unrelated)
++  await flush()
++  app.request(true)
++  await flush()
++  const oldCallback = [...world.listeners].find(callback => callback !== unrelated)
++  app.request(false)
++  await flush()
++  assert.deepEqual([...world.listeners], [unrelated])
++
++  app.request(true)
++  await flush()
++  oldCallback({ id: 2 })
++  world.cancel(1)
++  await flush()
++
++  assert.deepEqual([...world.tasks.keys()], [2])
++  assert.equal(world.listeners.size, 2)
++})
++
++test('AppPlugin only opens the form or starts tasks when the native VPN is confirmed running', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  world.globalState.excludeFromRecent = true
++  await flush()
++  assert.equal(app.request(true, world.RunState.pending), false)
++  assert.equal(app.request(true, world.RunState.unknown), false)
++  await flush()
++  assert.deepEqual(world.forms, [])
++  assert.deepEqual(world.calls, [])
++
++  assert.equal(app.request(true), true)
++  await flush()
++  assert.deepEqual(world.forms, ['app'])
++  assert.deepEqual(world.calls, [['start', 'entry', 1]])
++})
++
++test('a delayed service stop broadcast cannot terminate a TempAbility in a newer generation', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  world.addTemp()
++  world.holdBroadcasts()
++  await flush()
++  app.request(true)
++  await flush()
++  app.request(false)
++  const stale = world.broadcasts.find(message => message.event === 'SERVICE_STOP')
++  app.request(true)
++  world.globalState.runState = world.RunState.stop
++  world.deliver(stale)
++  await flush()
++  assert.deepEqual(world.terminations, [])
++
++  app.request(false)
++  world.deliver(world.broadcasts.at(-1))
++  world.deliver(world.broadcasts.at(-1))
++  await flush()
++  assert.deepEqual(world.terminations, ['temp'])
++})
++
++test('duplicate confirmation of the cancelled VPN session cannot reapply the task', async () => {
++  const world = fixture()
++  const app = world.addEntry()
++  app.request(true)
++  await flush()
++  world.cancel(1)
++  await flush()
++
++  assert.equal(app.request(true), false)
++  await flush()
++  assert.deepEqual(world.calls, [['start', 'entry', 1]])
++  assert.equal(world.tasks.size, 0)
++
++  app.request(false)
++  assert.equal(app.request(true), true)
++  await flush()
++  assert.deepEqual(world.calls.at(-1), ['start', 'entry', 2])
++})
++
++test('a missing task ID in the grant can be recovered from the owning ability', async () => {
++  const world = fixture()
++  world.omitTaskId()
++  const app = world.addEntry()
++  app.request(true)
++  await flush()
++  assert.deepEqual(world.calls, [['start', 'entry', 1]])
++  assert.deepEqual([...world.tasks.keys()], [1])
++
++  world.cancel(1)
++  await flush()
++  assert.deepEqual(world.calls, [['start', 'entry', 1]])
++  assert.equal(world.listeners.size, 0)
++})
++
++test('a newer confirmed run from a replacement ability retries cleanup once its predecessor stalls', async () => {
++  const world = fixture()
++  const original = world.addEntry()
++  original.request(true)
++  world.addTemp()
++  await flush()
++  world.failStops(true)
++  world.failQueries(true)
++  original.destroy()
++  await flush()
++  for (const delay of [250, 1000, 3000]) await world.tick(delay)
++
++  assert.equal(world.timers.size, 0)
++  assert.deepEqual([...world.tasks.keys()], [1])
++  world.globalState.runTime += 1
++  const replacement = world.addEntry('replacement')
++  await flush()
++  world.failStops(false)
++  assert.equal(replacement.request(true), true)
++  await flush()
++  assert.deepEqual([...world.tasks.keys()], [2])
++  assert.equal(world.peak(), 1)
++})
++
++test('a cancelled session stays cancelled even when its only ability is recreated', async () => {
++  const world = fixture()
++  const original = world.addEntry()
++  original.request(true)
++  await flush()
++  world.cancel(1)
++  original.destroy()
++  const replacement = world.addEntry('replacement')
++  assert.equal(replacement.request(true), false)
++  await flush()
++
++  assert.deepEqual(world.calls, [['start', 'entry', 1]])
++  assert.equal(world.tasks.size, 0)
++})
