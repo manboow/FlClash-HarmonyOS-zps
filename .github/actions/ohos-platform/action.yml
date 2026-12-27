@@ -1,0 +1,33 @@
+name: Install the pinned HarmonyOS SDK and Go port
+description: Install the same ARM64 cross build tools used for the baseline.
+runs:
+  using: composite
+  steps:
+    - uses: ErBWs/setup-ohos@4dbb63025116eb6165ceac58a4bf47cbdc5ac721 # v2 from V1
+      with:
+        version: ${{ env.SDK_VERSION }}
+        cache: true
+    - name: Cache the pinned OpenHarmony Go port
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/ohos-go
+        key: ohos-go-e33714935bdc9c907b9994966dc66cd01115df6d
+    - name: Install and verify Go
+      shell: bash
+      env:
+        GO_PORT_COMMIT: e33714935bdc9c907b9994966dc66cd01115df6d
+      run: |
+        port="$RUNNER_TEMP/ohos-go-port"
+        output="$RUNNER_TEMP/ohos-go"
+        if [ ! -x "$output/go/bin/go" ]; then
+          git clone --branch v0.1.0 --depth 1 https://github.com/DreamistW/go-ohos-port.git "$port"
+          test "$(git -C "$port" rev-parse HEAD)" = "$GO_PORT_COMMIT"
+          python3 "$port/scripts/prepare-toolchain.py" "$output"
+        fi
+        export GOROOT="$output/go"
+        "$GOROOT/bin/go" version | tee "$RUNNER_TEMP/ohos-go-version.txt"
+        test "$("$GOROOT/bin/go" env GOVERSION)" = go1.27.3
+        "$GOROOT/bin/go" tool dist list | grep -Fx 'openharmony/arm64'
+        echo "GOROOT=$GOROOT" >> "$GITHUB_ENV"
+        echo "GO=$GOROOT/bin/go" >> "$GITHUB_ENV"
+        echo "$GOROOT/bin" >> "$GITHUB_PATH"

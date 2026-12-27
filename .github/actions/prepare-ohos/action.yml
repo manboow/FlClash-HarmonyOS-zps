@@ -1,0 +1,27 @@
+name: Prepare the pinned application and submodules
+description: Apply the candidate overlay and fetch the pinned CA bundle.
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: Kepler16f/FlClash-ohos
+        ref: 178e263dd23200ca2ebd667a0f850e8867f6650f
+        submodules: recursive
+        path: source
+        persist-credentials: false
+    - name: Verify and apply the candidate
+      shell: bash
+      run: |
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        bash tools/prepare-source.sh source
+        git -C source diff --check
+        git -C source/concord diff --check
+        git -C source/plugins/prism_ui diff --check
+    - name: Verify CA bundle
+      shell: bash
+      run: |
+        bundle=source/concord/assets/ca-certificates.crt
+        mkdir -p "$(dirname "$bundle")"
+        curl -fsSL --retry 3 -o "$bundle" https://curl.se/ca/cacert-2026-09-25.pem
+        echo "a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505  $bundle" | sha256sum -c -

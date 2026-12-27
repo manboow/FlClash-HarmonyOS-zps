@@ -1,9 +1,9 @@
 diff --git a/lib/bootstrap.dart b/lib/bootstrap.dart
-index 76797e5..661ad53 100644
+index 76797e5e3ccd33987556b32889d35fea0a4b92c6..661ad53a0e9d81746a1e57661329a3c825662f3d 100644
 --- a/lib/bootstrap.dart
 +++ b/lib/bootstrap.dart
 @@ -182,8 +182,10 @@ class Bootstrap {
- 
+
    Future<void> _initApp() async {
      unawaited(_container.read(systemActionProvider.notifier).updateTray());
 -    unawaited(_container.read(updateActionProvider.notifier).settle());
@@ -16,19 +16,19 @@ index 76797e5..661ad53 100644
        autoLaunch?.updateStatus(_container.read(appSettingProvider).autoLaunch),
      );
 diff --git a/lib/common/app_update.dart b/lib/common/app_update.dart
-index bb9f3a7..da4172c 100644
+index bb9f3a7bfa06741b9b2f7492c04636d1d2e02e53..17d1f0917168916089bc6ba2f204ae5e9a4e3d93 100644
 --- a/lib/common/app_update.dart
 +++ b/lib/common/app_update.dart
 @@ -101,6 +101,10 @@ App? Function() resolveApkInstaller = () => app;
- 
+
  App? get apkInstaller => resolveApkInstaller();
- 
+
 +const _personalBuild = bool.fromEnvironment('FLCLASH_PERSONAL');
 +bool get isPersonalBuild => _personalBuild || system.isOhos;
 +bool get appUpdatesEnabled => !isPersonalBuild;
 +
  const _builtReleaseTag = String.fromEnvironment('RELEASE_TAG');
- 
+
  /// A prerelease build carries only `X.Y.Z` as its version name, so the tag
 @@ -118,7 +122,10 @@ ReleaseVersion installedReleaseVersion(
  String installedVersionLabel(
@@ -36,14 +36,14 @@ index bb9f3a7..da4172c 100644
    String builtTag = _builtReleaseTag,
 -}) => ReleaseVersion.tryParse(builtTag)?.toString() ?? 'v$packageVersion';
 +}) {
-+  if (isPersonalBuild) return 'v$packageVersion Fo zza personally';
++  if (isPersonalBuild) return 'v0.97-zps-2 Fo zza personally';
 +  return ReleaseVersion.tryParse(builtTag)?.toString() ?? 'v$packageVersion';
 +}
- 
+
  /// The installed version as the update card sets it beside a tag without its
  /// leading `v`.
 diff --git a/lib/common/request.dart b/lib/common/request.dart
-index d36d3c4..2f03add 100644
+index d36d3c401dab665bba8b7c1474ce25a93a20490a..2f03addd7f7bab0d823761bbc89c40e881a018d0 100644
 --- a/lib/common/request.dart
 +++ b/lib/common/request.dart
 @@ -112,6 +112,7 @@ class Request {
@@ -63,7 +63,7 @@ index d36d3c4..2f03add 100644
        for (var page = 1; page <= _releasePages; page++) {
          final response = await dio.get<List<dynamic>>(
 @@ -197,6 +199,7 @@ class Request {
- 
+
    /// The release page redirect still answers once the hourly API quota is spent.
    Future<Map<String, dynamic>> latestRelease() async {
 +    if (!appUpdatesEnabled) throw UnsupportedError('App updates disabled');
@@ -78,114 +78,8 @@ index d36d3c4..2f03add 100644
      final checksums = updateChecksumsName(tag);
      final sums = await _releaseFile(
        checksums,
-diff --git a/lib/manager/core_manager.dart b/lib/manager/core_manager.dart
-index a3dfc91..477edc4 100644
---- a/lib/manager/core_manager.dart
-+++ b/lib/manager/core_manager.dart
-@@ -13,6 +13,7 @@ import 'package:fl_clash/providers/core.dart';
- import 'package:fl_clash/providers/database.dart';
- import 'package:fl_clash/providers/mitm.dart';
- import 'package:fl_clash/providers/state.dart';
-+import 'package:fl_clash/state.dart';
- import 'package:flutter/widgets.dart';
- import 'package:flutter_riverpod/flutter_riverpod.dart';
- import 'package:prism_ui/banner.dart';
-@@ -35,6 +36,7 @@ class _CoreContainerState extends ConsumerState<CoreManager> {
-   StreamSubscription<String>? _crashes;
-   ProviderSubscription<ConfigPatch>? _edits;
-   bool _away = false;
-+  bool _recoverOnShow = false;
-   var _shownSince = 0;
-   bool _usageOn = false;
-   Timer? _usageTimer;
-@@ -111,6 +113,17 @@ class _CoreContainerState extends ConsumerState<CoreManager> {
-     });
-     ref.listenManual(appVisibleProvider, (_, visible) {
-       _setAway(!visible);
-+      if (visible && _recoverOnShow) {
-+        _recoverOnShow = false;
-+        if (ref.read(coreStatusProvider) == CoreStatus.disconnected &&
-+            ref.read(appSettingProvider).autoRun &&
-+            !ref.read(suspendProvider) &&
-+            ref.read(setupActionProvider.notifier).wantsRunning) {
-+          unawaited(
-+            globalState.safeRun(ref.read(coreActionProvider.notifier).restartCore),
-+          );
-+        }
-+      }
-       if (visible && _usageOn) {
-         _collectUsage();
-       }
-@@ -127,6 +140,7 @@ class _CoreContainerState extends ConsumerState<CoreManager> {
-     );
-     ref.listenManual(coreStatusProvider, (prev, next) {
-       if (next == CoreStatus.connected && prev != CoreStatus.connected) {
-+        _recoverOnShow = false;
-         _openFeeds();
-         if (!ref.read(appSettingProvider).trafficStatistics) {
-           unawaited(ref.read(usageActionProvider.notifier).stop());
-@@ -519,7 +533,13 @@ class _CoreContainerState extends ConsumerState<CoreManager> {
-     }
-     ref.read(coreStatusProvider.notifier).value = CoreStatus.disconnected;
-     ref.read(coreStopReasonProvider.notifier).value = message;
--    ref.read(setupActionProvider.notifier).onCoreLost();
-+    final setup = ref.read(setupActionProvider.notifier);
-+    setup.onCoreLost();
-+    _recoverOnShow =
-+        system.isOhos &&
-+        !ref.read(isDeveloperBuildProvider) &&
-+        ref.read(appSettingProvider).autoRun &&
-+        setup.wantsRunning;
-     if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
-       dialogs.showBanner(message, level: BannerLevel.error);
-     }
-diff --git a/lib/providers/action.dart b/lib/providers/action.dart
-index 1123c27..76eaa13 100644
---- a/lib/providers/action.dart
-+++ b/lib/providers/action.dart
-@@ -23,6 +23,7 @@ import 'package:fl_clash/models/models.dart';
- import 'package:fl_clash/plugins/app.dart';
- import 'package:fl_clash/plugins/service.dart';
- import 'package:fl_clash/providers/actions/setup_apply.dart';
-+import 'package:fl_clash/providers/actions/setup_ohos.dart';
- import 'package:fl_clash/providers/actions/setup_profile.dart';
- import 'package:fl_clash/providers/actions/setup_run.dart';
- import 'package:fl_clash/providers/actions/setup_runtime.dart';
-diff --git a/lib/providers/actions/setup.dart b/lib/providers/actions/setup.dart
-index c19e2b0..f815640 100644
---- a/lib/providers/actions/setup.dart
-+++ b/lib/providers/actions/setup.dart
-@@ -130,24 +130,13 @@ class SetupAction extends _$SetupAction
-           if (!wanted()) return;
-           final refused = await service.syncState(ref.read(sharedStateProvider));
-           if (refused.isNotEmpty) throw StateError(refused);
--          await setListening(true);
--          if (!await service.ohosStart()) {
--            await setListening(false);
--            throw CoreMethodException(
--              code: 'service_refused',
--              message: ServiceFailure.service.label,
--            );
--          }
-+          final startedAt = await startOhosRun(service, setListening);
-+          if (!wanted()) return;
-           unawaited(app?.setBackgroundRunning(true));
-           run.phase = DispatchPhase.sent;
--          final runTime = await service.ohosGetRunTime();
--          _confirm(
--            runTime > 0 ? DateTime.fromMillisecondsSinceEpoch(runTime) : clock.now(),
--            show: wanted(),
--          );
-+          _confirm(startedAt);
-         } else {
--          await service.ohosStop();
--          await setListening(false);
-+          await stopOhosRun(service, setListening);
-           unawaited(app?.setBackgroundRunning(false));
-           if (!run.running) run.phase = DispatchPhase.stopped;
-           _confirm(null, show: wanted());
 diff --git a/lib/providers/actions/update.dart b/lib/providers/actions/update.dart
-index f968db8..299e289 100644
+index f968db882ce0ef6deec66eb850f42008aa11050a..299e289c483abf012071ebab33e726eb32f66369 100644
 --- a/lib/providers/actions/update.dart
 +++ b/lib/providers/actions/update.dart
 @@ -15,6 +15,7 @@ class UpdateAction extends _$UpdateAction {
@@ -197,7 +91,7 @@ index f968db8..299e289 100644
        case UpdateChecking(user: final asked):
          if (user && !asked) {
 @@ -124,6 +125,7 @@ class UpdateAction extends _$UpdateAction {
- 
+
    /// Downloads the latest release for this build even when it is not newer.
    Future<void> testDownload() async {
 +    if (!appUpdatesEnabled) return;
@@ -206,20 +100,20 @@ index f968db8..299e289 100644
      _state = const UpdateChecking(user: true);
 @@ -265,6 +267,7 @@ class UpdateAction extends _$UpdateAction {
    }
- 
+
    Future<void> install() async {
 +    if (!appUpdatesEnabled) return;
      final download = _state;
      if (download is! UpdateReady) return;
      if (apkInstaller case final android?) {
 diff --git a/lib/providers/config.dart b/lib/providers/config.dart
-index 70dc6d8..67d9741 100644
+index 70dc6d8845bea5bbadc87b5fcc50f481f574820b..67d97417475b082d6c0e5d2778785c920962b967 100644
 --- a/lib/providers/config.dart
 +++ b/lib/providers/config.dart
 @@ -5,11 +5,14 @@ import 'package:riverpod_annotation/riverpod_annotation.dart';
- 
+
  part 'generated/config.g.dart';
- 
+
 +AppSettingProps _appSettingsForBuild(AppSettingProps settings) =>
 +    appUpdatesEnabled ? settings : settings.copyWith(autoCheckUpdate: false);
 +
@@ -231,10 +125,10 @@ index 70dc6d8..67d9741 100644
 +    return _appSettingsForBuild(const AppSettingProps());
    }
  }
- 
+
 @@ -149,7 +152,9 @@ Config _config(Ref ref) {
  }
- 
+
  void writeConfig(Ref ref, Config config) {
 -  ref.read(appSettingProvider.notifier).value = config.appSettingProps;
 +  ref.read(appSettingProvider.notifier).value = _appSettingsForBuild(
@@ -244,7 +138,7 @@ index 70dc6d8..67d9741 100644
    ref.read(vpnSettingProvider.notifier).value = config.vpnProps;
    ref.read(networkSettingProvider.notifier).value = config.networkProps;
 @@ -167,7 +172,9 @@ void writeConfig(Ref ref, Config config) {
- 
+
  List<Override> buildConfigOverrides(Config config) {
    return [
 -    appSettingProvider.overrideWithBuild((_, _) => config.appSettingProps),
@@ -255,7 +149,7 @@ index 70dc6d8..67d9741 100644
      vpnSettingProvider.overrideWithBuild((_, _) => config.vpnProps),
      networkSettingProvider.overrideWithBuild((_, _) => config.networkProps),
 diff --git a/lib/views/about.dart b/lib/views/about.dart
-index 26a0c81..050daeb 100644
+index 26a0c816946eda86a959c2629936f03dd20f51d3..050daeb8682ddbd25ac75d46807dab613bed915d 100644
 --- a/lib/views/about.dart
 +++ b/lib/views/about.dart
 @@ -130,9 +130,11 @@ class AboutView extends ConsumerWidget {
@@ -361,7 +255,7 @@ index 26a0c81..050daeb 100644
        ),
      );
 diff --git a/lib/views/developer.dart b/lib/views/developer.dart
-index 572ccbc..2993c04 100644
+index 572ccbc98a2731d03889836aa05fdbb009d9ae69..2993c04ef0eab591abdcbcb0ea781876ef127e64 100644
 --- a/lib/views/developer.dart
 +++ b/lib/views/developer.dart
 @@ -59,7 +59,7 @@ class DeveloperView extends ConsumerWidget {
@@ -374,495 +268,22 @@ index 572ccbc..2993c04 100644
              title: Text(appLocalizations.updateDownloadTest),
              onTap: () => unawaited(
 diff --git a/ohos/AppScope/app.json5 b/ohos/AppScope/app.json5
-index 81a1380..cfe22ba 100644
+index 81a1380b6591dd5d2ae537ecd0ca5094a5c19360..9bc632cb754f7d35aed3148789d3e068c1161bb4 100644
 --- a/ohos/AppScope/app.json5
 +++ b/ohos/AppScope/app.json5
-@@ -1,6 +1,6 @@
+@@ -1,8 +1,8 @@
  {
    "app": {
 -    "bundleName": "com.follow.clash",
 +    "bundleName": "com.follow.clashzza",
      "vendor": "example",
-     "versionCode": 2026122201,
+-    "versionCode": 2026122201,
++    "versionCode": 2026122702,
      "versionName": "0.9.7",
-diff --git a/ohos/entry/src/main/ets/extensionAbility/VpnExtAbility.ets b/ohos/entry/src/main/ets/extensionAbility/VpnExtAbility.ets
-index e62786a..5f9dcb4 100644
---- a/ohos/entry/src/main/ets/extensionAbility/VpnExtAbility.ets
-+++ b/ohos/entry/src/main/ets/extensionAbility/VpnExtAbility.ets
-@@ -110,6 +110,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
-   private tunRunning: boolean = false
-   private networkManager: NetworkManager | undefined
-   private runTime: number = 0
-+  private transitions: Promise<void> = Promise.resolve()
-+  private closing: boolean = false
-+  private retryTimer: number = -1
-   private sender: ChunkedSender = new ChunkedSender()
-   private concord: ConcordClient = new ConcordClient()
-   private frameSessions: Map<number, BridgedSession> = new Map<number, BridgedSession>()
-@@ -123,19 +126,29 @@ export default class VpnExtAbility extends VpnExtensionAbility {
-     this.concord.ensureStarted()
-     this.vpnConnection = vpnExtension.createVpnConnection(this.context)
-     this.networkManager = new NetworkManager()
--    this.networkManager.subscribe(
-+    this.watchNetwork(0)
-+  }
-+
-+  private watchNetwork(attempt: number): void {
-+    if (this.closing) return
-+    this.networkManager?.subscribe(
-       (servers: string[], changed: boolean): Promise<void> => this.concord.updateNetwork(servers, changed),
-     ).catch((err: Error) => {
-       console.log(`NetworkManager subscribe failed <= ${err.message ?? err}`)
-+      const waits: number[] = [1000, 3000, 10000]
-+      if (!this.closing && attempt < waits.length) {
-+        this.retryTimer = setTimeout(() => this.watchNetwork(attempt + 1), waits[attempt])
-+      }
-     })
-   }
- 
-   onDestroy(): void {
-+    this.closing = true
-+    clearTimeout(this.retryTimer)
-+    this.networkManager?.unsubscribe().catch(() => {})
-     this.closeAllFrameSessions()
--    this.teardownTun().finally(() => {
-+    this.transitions = this.transitions.then(() => this.teardownTun()).finally(() => {
-       this.concord.close()
--      this.networkManager?.unsubscribe().catch(() => {
--      })
-     })
-   }
- 
-@@ -262,7 +275,9 @@ export default class VpnExtAbility extends VpnExtensionAbility {
-     const reply = rpc.MessageSequence.create()
-     options.setAsync(false)
-     send.writeLong(runTime)
--    remote.sendMessageRequest(0, send, reply, options).finally(() => {
-+    remote.sendMessageRequest(0, send, reply, options).catch((err: Error) => {
-+      console.error(`VPN callback failed: ${err.message}`)
-+    }).finally(() => {
-       send.reclaim()
-       reply.reclaim()
-     })
-@@ -346,50 +361,57 @@ export default class VpnExtAbility extends VpnExtensionAbility {
-   }
- 
-   handleStartService(vpnOptions: VpnOptions, runTime: number, remote: rpc.RemoteObject): void {
-+    this.transitions = this.transitions.then(() => this.startService(vpnOptions, runTime)).catch((err: Error) => {
-+      console.error(`VPN start failed: ${err.message}`)
-+      this.runTime = 0
-+    }).then(() => {
-+      if (!this.closing) this.sendResult(remote, this.runTime)
-+    }).catch((err: Error) => {
-+      console.error(`VPN reply failed: ${err.message}`)
-+    })
-+  }
-+
-+  private async startService(vpnOptions: VpnOptions, runTime: number): Promise<void> {
-+    if (this.closing) return
-+    await this.teardownTun()
-+    this.runTime = 0
-+    if (this.closing) return
-     if (vpnOptions.enable) {
-       const mtu = this.resolveMtu(vpnOptions.mtu)
-       const vpnConfig = this.toVpnConfig(vpnOptions)
- 
--      this.teardownTun().then(async (): Promise<number> => {
--        await this.networkManager?.refresh()
--        const conn = this.vpnConnection
--        if (!conn) {
--          return Promise.reject(new Error('VpnConnection is unavailable'))
--        }
--        return conn.create(vpnConfig)
--      }).then((fd: number) => this.concord.startTun(
--        fd,
--        (socketFd: number): Promise<boolean> => this.protect(socketFd),
--        {
--          mtu,
--          address: this.toTunAddresses(vpnOptions),
--          // Containers may ignore VpnConfig DNS. Concord matches this wildcard on both families at port 53.
--          dns: [NET_ANY],
--          congestionController: vpnOptions.congestionController ?? '',
--        },
--      )).then(() => {
-+      await this.networkManager?.refresh()
-+      if (this.closing) return
-+      const conn = this.vpnConnection
-+      if (!conn) throw new Error('VpnConnection is unavailable')
-+      try {
-+        const fd = await conn.create(vpnConfig)
-+        await this.concord.startTun(
-+          fd,
-+          (socketFd: number): Promise<boolean> => this.protect(socketFd),
-+          {
-+            mtu,
-+            address: this.toTunAddresses(vpnOptions),
-+            // Containers may ignore VpnConfig DNS. Concord matches this wildcard on both families at port 53.
-+            dns: [NET_ANY],
-+            congestionController: vpnOptions.congestionController ?? '',
-+          },
-+        )
-         this.tunRunning = true
--        this.runTime = runTime !== 0 ? runTime : Date.now()
--      }).catch((err: Error) => {
--        console.log(`Call startTun failed <= ${err.message ?? err}`)
--        this.vpnConnection?.destroy().catch(() => {
--        })
--        this.tunRunning = false
--        this.runTime = 0
--      }).finally(() => {
--        this.sendResult(remote, this.runTime)
--      })
--    } else {
--      this.tunRunning = false
--      this.runTime = runTime !== 0 ? runTime : Date.now()
--      this.sendResult(remote, this.runTime)
-+      } catch (err) {
-+        await conn.destroy().catch(() => {})
-+        throw err instanceof Error ? err : new Error(`${err}`)
-+      }
-     }
-+    this.runTime = runTime !== 0 ? runTime : Date.now()
-   }
- 
-   handleStopService(remote: rpc.RemoteObject): void {
--    this.teardownTun().finally(() => {
-+    this.transitions = this.transitions.then(() => this.teardownTun()).then(() => {
-       this.runTime = 0
--      this.sendResult(remote, this.runTime)
-+      if (!this.closing) this.sendResult(remote, 0)
-+    }).catch((err: Error) => {
-+      console.error(`VPN stop failed: ${err.message}`)
-     })
-   }
- 
-diff --git a/ohos/entry/src/main/ets/managers/NetworkManager.ets b/ohos/entry/src/main/ets/managers/NetworkManager.ets
-index a25e7ed..772659f 100644
---- a/ohos/entry/src/main/ets/managers/NetworkManager.ets
-+++ b/ohos/entry/src/main/ets/managers/NetworkManager.ets
-@@ -1,7 +1,8 @@
- import { connection } from '@kit.NetworkKit'
- import { Network } from '../models/Network'
- 
--const DNS_UPDATE_DELAY_MS: number = 200
-+const DNS_UPDATE_DELAY_MS: number = 500
-+const RETRY_MS: number[] = [1000, 3000, 10000]
- 
- export default class NetworkManager {
-   private netConnection: connection.NetConnection | null = null
-@@ -9,8 +10,12 @@ export default class NetworkManager {
-   private preDnsList: string[] = []
-   private lastActiveNetId: number | null = null
-   private updateTimer: number = -1
-+  private firstEventAt: number = 0
-   private onDnsUpdate: ((servers: string[], changed: boolean) => Promise<void>) | null = null
--  private pendingUpdate: Promise<void> | undefined
-+  private pendingUpdate: Promise<void> = Promise.resolve()
-+  private generation: number = 0
-+  private retries: number = 0
-+  private offline: boolean = false
- 
-   private asSocketAddressText(address: connection.NetAddress, port: number): string {
-     if (address.family === 2 || address.address.includes(':')) {
-@@ -101,12 +106,16 @@ export default class NetworkManager {
-     }
-   }
- 
--  private scheduleUpdate(): void {
-+  private scheduleUpdate(delay: number = DNS_UPDATE_DELAY_MS): void {
-     this.clearTimer()
-+    const now = Date.now()
-+    if (this.firstEventAt === 0 || now < this.firstEventAt) this.firstEventAt = now
-+    const wait = delay === DNS_UPDATE_DELAY_MS ? Math.min(delay, Math.max(0, this.firstEventAt + 1500 - now)) : delay
-     this.updateTimer = setTimeout(() => {
-       this.updateTimer = -1
-+      this.firstEventAt = 0
-       this.flushNetworkUpdate()
--    }, DNS_UPDATE_DELAY_MS)
-+    }, wait)
-   }
- 
-   refresh(): Promise<void> {
-@@ -114,7 +123,21 @@ export default class NetworkManager {
-     return this.flushNetworkUpdate()
-   }
- 
--  private async flushNetworkUpdate(): Promise<void> {
-+  private flushNetworkUpdate(): Promise<void> {
-+    const generation = this.generation
-+    this.pendingUpdate = this.pendingUpdate.then(async (): Promise<void> => {
-+      if (generation === this.generation) await this.deliver(generation)
-+    }).catch((err: Error) => {
-+      if (generation !== this.generation) return
-+      console.error(`Concord network.update failed: ${err.message ?? err}`)
-+      if (this.retries < RETRY_MS.length && this.updateTimer === -1) {
-+        this.scheduleUpdate(RETRY_MS[this.retries++])
-+      }
-+    })
-+    return this.pendingUpdate
-+  }
-+
-+  private async deliver(generation: number): Promise<void> {
-     const callback = this.onDnsUpdate
-     if (!callback) {
-       return
-@@ -158,8 +181,7 @@ export default class NetworkManager {
-     }
- 
-     const previousId = this.lastActiveNetId
--    const previousDns = this.preDnsList
--    const changed = previousId !== null && previousId !== bestNetId
-+    const changed = bestNetId !== null && (this.offline || (previousId !== null && previousId !== bestNetId))
- 
-     const rawDnses: connection.NetAddress[] = bestNetwork !== null ? bestNetwork.dnses : []
-     const dnsList: string[] = Array.from(
-@@ -169,21 +191,17 @@ export default class NetworkManager {
-           .map((address: connection.NetAddress) => this.asSocketAddressText(address, 53))
-       )
-     )
--    if (!changed && dnsList.length === this.preDnsList.length &&
-+    if (previousId === bestNetId && dnsList.length === this.preDnsList.length &&
-       dnsList.every((dns: string, i: number) => dns === this.preDnsList[i])) {
--      await this.pendingUpdate
-+      this.retries = 0
-       return
-     }
-+    await callback(dnsList, changed)
-+    if (generation !== this.generation) return
-+    this.retries = 0
-+    this.offline = bestNetId === null && (previousId !== null || this.offline)
-     this.lastActiveNetId = bestNetId
-     this.preDnsList = dnsList
--    this.pendingUpdate = callback(dnsList, changed).catch((err: Error) => {
--      if (this.preDnsList === dnsList) {
--        this.preDnsList = previousDns
--        this.lastActiveNetId = previousId
--      }
--      console.error(`Concord network.update failed: ${err.message ?? err}`)
--    })
--    await this.pendingUpdate
-   }
- 
-   subscribe(callback: (servers: string[], changed: boolean) => Promise<void>): Promise<void> {
-@@ -192,22 +210,25 @@ export default class NetworkManager {
-       return this.refresh()
-     }
-     return new Promise<void>((resolve, reject) => {
-+      this.generation++
-+      this.offline = false
-+      this.retries = 0
-       this.onDnsUpdate = callback
-       this.networkMap.clear()
-       this.preDnsList = []
-       this.lastActiveNetId = null
- 
-       const netConnection = connection.createNetConnection()
--      this.netConnection = netConnection
--
-       netConnection.on('netAvailable', (netHandle: connection.NetHandle) => {
-+        if (this.netConnection !== netConnection) return
-         if (netHandle?.netId) {
-           this.seedNetwork(netHandle)
--          this.flushNetworkUpdate()
-+          this.scheduleUpdate()
-         }
-       })
- 
-       netConnection.on('netCapabilitiesChange', (netCapabilityInfo: connection.NetCapabilityInfo) => {
-+        if (this.netConnection !== netConnection) return
-         const netHandle = netCapabilityInfo?.netHandle
-         const netId = netHandle?.netId
-         const bearerTypes = netCapabilityInfo?.netCap?.bearerTypes
-@@ -226,6 +247,7 @@ export default class NetworkManager {
-       })
- 
-       netConnection.on('netConnectionPropertiesChange', (netConnectionPropertyInfo: connection.NetConnectionPropertyInfo) => {
-+        if (this.netConnection !== netConnection) return
-         const netHandle = netConnectionPropertyInfo?.netHandle
-         const netId = netHandle?.netId
-         const dnses = netConnectionPropertyInfo?.connectionProperties?.dnses
-@@ -244,16 +266,23 @@ export default class NetworkManager {
-       })
- 
-       netConnection.on('netLost', (netHandle: connection.NetHandle) => {
-+        if (this.netConnection !== netConnection) return
-         if (netHandle?.netId) {
-           this.networkMap.delete(netHandle.netId)
-           this.scheduleUpdate()
-         }
-       })
- 
-+      this.netConnection = netConnection
-       this.seedExistingNetworks()
-       this.flushNetworkUpdate()
- 
--      netConnection.register((err: Error) => {
-+      const registered = (err: Error): void => {
-+        if (this.netConnection !== netConnection) {
-+          if (!err) netConnection.unregister(() => {})
-+          resolve()
-+          return
-+        }
-         if (err) {
-           this.netConnection = null
-           reject(err)
-@@ -261,14 +290,21 @@ export default class NetworkManager {
-           this.flushNetworkUpdate()
-           resolve()
-         }
--      })
-+      }
-+      try {
-+        netConnection.register(registered)
-+      } catch (err) {
-+        this.netConnection = null
-+        reject(err)
-+      }
-     })
-   }
- 
-   unsubscribe(): Promise<void> {
-     this.clearTimer()
-     this.onDnsUpdate = null
--    this.pendingUpdate = undefined
-+    this.firstEventAt = 0
-+    this.generation++
-     this.networkMap.clear()
-     this.preDnsList = []
-     this.lastActiveNetId = null
-diff --git a/ohos/entry/src/main/ets/managers/NotificationManager.ets b/ohos/entry/src/main/ets/managers/NotificationManager.ets
-index a61e06c..2213c75 100644
---- a/ohos/entry/src/main/ets/managers/NotificationManager.ets
-+++ b/ohos/entry/src/main/ets/managers/NotificationManager.ets
-@@ -8,6 +8,12 @@ export default class NotificationManager {
-   private context: common.UIAbilityContext
-   private subscriber: commonEventManager.CommonEventSubscriber
-   private unlock: (() => void) | undefined
-+  private disposed: boolean = false
-+  private requested: boolean = false
-+  private active: boolean = false
-+  private listening: boolean = false
-+  private pending: Promise<void> = Promise.resolve()
-+
-   private get lock(): Lock {
-     if (!AppStorage.has('notification_lock')) AppStorage.setOrCreate('notification_lock', new Lock())
-     return AppStorage.get('notification_lock') as Lock
-@@ -22,33 +28,59 @@ export default class NotificationManager {
- 
-   subscribe(): Promise<void> {
-     return this.lock.acquire(this.context.abilityInfo.name).then((unlock: () => void) => {
-+      if (this.disposed) {
-+        unlock()
-+        return Promise.resolve()
-+      }
-       this.unlock = unlock
--      if (globalState.runState === RunState.start) this.startContinuousTask()
-       return commonEventManager.subscribeToEvent(this.subscriber, (commonEventData: commonEventManager.CommonEventData) => {
-         if (commonEventData.event === 'SERVICE_START') {
--          this.startContinuousTask()
-+          if (globalState.runState === RunState.start) this.setRunning(true)
-         } else if (commonEventData.event === 'SERVICE_STOP') {
--          this.stopContinuousTask()
-+          this.setRunning(false)
-         }
-+      }).then(() => {
-+        if (!this.disposed && globalState.runState === RunState.start) this.setRunning(true)
-       }).catch((err: Error) => {
-         if (this.unlock) {
-           this.unlock()
-           this.unlock = undefined
-         }
--        throw err
-+        console.error(`Background subscription failed: ${err.message}`)
-       })
--    })    
-+    })
-   }
- 
-   unsubscribe(): Promise<void> {
-+    this.disposed = true
-     commonEventManager.unsubscribe(this.subscriber)
--    if (this.unlock) {
--      this.unlock()
--      this.unlock = undefined
--    } else {
-+    if (!this.unlock) {
-       this.lock.revoke(this.context.abilityInfo.name)
-+      return Promise.resolve()
-     }
--    return Promise.resolve()
-+    this.setRunning(false)
-+    return this.pending.finally(() => {
-+      this.unlock?.()
-+      this.unlock = undefined
-+    })
-+  }
-+
-+  private setRunning(value: boolean): void {
-+    this.requested = value && !this.disposed
-+    this.pending = this.pending.then(async (): Promise<void> => {
-+      if (!this.requested) {
-+        this.removeListener()
-+        if (this.active) {
-+          await backgroundTaskManager.stopBackgroundRunning(this.context)
-+          this.active = false
-+        }
-+      } else if (!this.active && this.unlock) {
-+        await this.startContinuousTask()
-+      }
-+    }).catch((err: Error) => {
-+      if (!this.active) this.removeListener()
-+      console.error(`Background task failed: ${err.message ?? err}`)
-+    })
-   }
- 
-   private startContinuousTask(): Promise<void> {
-@@ -62,15 +94,24 @@ export default class NotificationManager {
-       actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
-     }
-     return wantAgent.getWantAgent(wantAgentInfo).then((wantAgentObj: WantAgent) => {
--      backgroundTaskManager.on('continuousTaskCancel', (cancelInfo: backgroundTaskManager.ContinuousTaskCancelInfo) => {
--        if (this.unlock) setTimeout(() => this.startContinuousTask(), 1000)
-+      if (!this.requested || !this.unlock) return Promise.resolve()
-+      if (!this.listening) {
-+        backgroundTaskManager.on('continuousTaskCancel', (cancelInfo: backgroundTaskManager.ContinuousTaskCancelInfo) => {
-+          this.requested = false
-+          this.active = false
-+          console.warn('Continuous task cancelled by system or user')
-+        })
-+        this.listening = true
-+      }
-+      return backgroundTaskManager.startBackgroundRunning(this.context, backgroundTaskManager.BackgroundMode.TASK_KEEPING, wantAgentObj).then(() => {
-+        this.active = true
-       })
--      return backgroundTaskManager.startBackgroundRunning(this.context, backgroundTaskManager.BackgroundMode.TASK_KEEPING, wantAgentObj)
-     })
-   }
- 
--  private stopContinuousTask(): Promise<void> {
-+  private removeListener(): void {
-+    if (!this.listening) return
-     backgroundTaskManager.off('continuousTaskCancel')
--    return backgroundTaskManager.stopBackgroundRunning(this.context)
-+    this.listening = false
-   }
- }
-\ No newline at end of file
-diff --git a/ohos/entry/src/main/ets/plugins/ServicePlugin.ets b/ohos/entry/src/main/ets/plugins/ServicePlugin.ets
-index 4fcaef4..faa6616 100644
---- a/ohos/entry/src/main/ets/plugins/ServicePlugin.ets
-+++ b/ohos/entry/src/main/ets/plugins/ServicePlugin.ets
-@@ -203,7 +203,7 @@ export default class ServicePlugin implements FlutterPlugin, MethodCallHandler {
-     timer = setTimeout(() => {
-       finish(previous)
-       this.channel?.invokeMethod('disconnected', 'VpnExtAbility timed out')
--    }, 15000)
-+    }, 45000)
-     const callback = new ResultStub(running ? 'handleStart' : 'handleStop', finish)
-     const request = running
-       ? this.parent.handleStartService(globalState.state?.vpnOptions ?? new VpnOptions(), previous, callback)
+     "icon": "$media:layered_image",
+     "label": "$string:app_name"
 diff --git a/ohos/entry/src/main/ets/widget/pages/WidgetCard.ets b/ohos/entry/src/main/ets/widget/pages/WidgetCard.ets
-index b9e27bf..80599dc 100644
+index b9e27bf17772ed781fdec8382f96b363377f5da9..80599dc40b6d13eca89b89d1b5b30d62daf41f56 100644
 --- a/ohos/entry/src/main/ets/widget/pages/WidgetCard.ets
 +++ b/ohos/entry/src/main/ets/widget/pages/WidgetCard.ets
 @@ -19,7 +19,7 @@ struct WidgetCard {
@@ -887,9 +308,22 @@ index b9e27bf..80599dc 100644
 -}
 \ No newline at end of file
 +}
+diff --git a/pubspec.yaml b/pubspec.yaml
+index ba38808bd5d27a2fe322852f49d61c652dca6bbe..776b8cd22c56ec2d4f5c262b59f568e10fbb5746 100644
+--- a/pubspec.yaml
++++ b/pubspec.yaml
+@@ -1,7 +1,7 @@
+ name: fl_clash
+ description: A HarmonyOS NEXT proxy client based on the Concord core, simple and easy to use, open-source and ad-free.
+ publish_to: 'none'
+-version: 0.9.7-ohos+2026122201
++version: 0.9.7-ohos+2026122702
+ environment:
+   sdk: '>=3.10.0 <4.0.0'
+   flutter: '>=3.50.0'
 diff --git a/test/widgets/personal_build_test.dart b/test/widgets/personal_build_test.dart
 new file mode 100644
-index 0000000..865ee86
+index 0000000000000000000000000000000000000000..f11c5d4562754c9fd773b14ff71ca1425156aa42
 --- /dev/null
 +++ b/test/widgets/personal_build_test.dart
 @@ -0,0 +1,98 @@
@@ -943,7 +377,7 @@ index 0000000..865ee86
 +    await tester.pump();
 +    final l = currentAppLocalizations;
 +    final match = personal ? findsNothing : findsOneWidget;
-+    final label = personal ? 'v$version Fo zza personally' : 'v$version';
++    final label = personal ? 'v0.97-zps-2 Fo zza personally' : 'v$version';
 +    expect(find.text(label), findsOneWidget);
 +    expect(find.text(l.checkUpdate), match);
 +    expect(find.text(l.autoCheckUpdate), match);
@@ -955,7 +389,7 @@ index 0000000..865ee86
 +      const tag = 'v0.9.7-ohos';
 +      expect(
 +        installedVersionName(version, builtTag: tag),
-+        '0.9.7 Fo zza personally',
++        '0.97-zps-2 Fo zza personally',
 +      );
 +      expect(installedReleaseVersion(version, builtTag: tag).toString(), tag);
 +    });
@@ -990,120 +424,4 @@ index 0000000..865ee86
 +      );
 +    });
 +  }
-+}
-diff --git a/lib/providers/actions/setup_ohos.dart b/lib/providers/actions/setup_ohos.dart
-new file mode 100644
-index 0000000..1c2a23a
---- /dev/null
-+++ b/lib/providers/actions/setup_ohos.dart
-@@ -0,0 +1,37 @@
-+import 'package:fl_clash/common/app_localizations.dart';
-+import 'package:fl_clash/core/api/errors.dart';
-+import 'package:fl_clash/plugins/service.dart';
-+
-+Future<DateTime> startOhosRun(
-+  Service service,
-+  Future<void> Function(bool) setListening,
-+) async {
-+  await setListening(true);
-+  try {
-+    final started = await service.ohosStart();
-+    final runTime = started ? await service.ohosGetRunTime() : 0;
-+    if (runTime <= 0) {
-+      throw CoreMethodException(
-+        code: 'service_refused',
-+        message: currentAppLocalizations.vpnServiceStartFailed,
-+      );
-+    }
-+    return DateTime.fromMillisecondsSinceEpoch(runTime);
-+  } catch (_) {
-+    await setListening(false);
-+    rethrow;
-+  }
-+}
-+
-+Future<void> stopOhosRun(
-+  Service service,
-+  Future<void> Function(bool) setListening,
-+) async {
-+  if (!await service.ohosStop()) {
-+    throw CoreMethodException(
-+      code: 'service_refused',
-+      message: currentAppLocalizations.serviceFailed,
-+    );
-+  }
-+  await setListening(false);
-+}
-diff --git a/test/providers/setup_ohos_test.dart b/test/providers/setup_ohos_test.dart
-new file mode 100644
-index 0000000..efab2b6
---- /dev/null
-+++ b/test/providers/setup_ohos_test.dart
-@@ -0,0 +1,67 @@
-+import 'package:fl_clash/core/api/errors.dart';
-+import 'package:fl_clash/plugins/service.dart';
-+import 'package:fl_clash/providers/actions/setup_ohos.dart';
-+import 'package:flutter_test/flutter_test.dart';
-+import 'package:mocktail/mocktail.dart';
-+
-+class _Service extends Mock implements Service {}
-+
-+void main() {
-+  TestWidgetsFlutterBinding.ensureInitialized();
-+  late _Service service;
-+  final transitions = <bool>[];
-+  Future<void> listen(bool enabled) async {
-+    transitions.add(enabled);
-+  }
-+
-+  setUp(() {
-+    service = _Service();
-+    transitions.clear();
-+  });
-+
-+  test('OHOS confirms the timestamp and stops after acknowledgement', () async {
-+    when(service.ohosStart).thenAnswer((_) async => true);
-+    when(service.ohosGetRunTime).thenAnswer((_) async => 12345);
-+    when(service.ohosStop).thenAnswer((_) async => true);
-+    final start = await startOhosRun(service, listen);
-+    expect(start.millisecondsSinceEpoch, 12345);
-+    expect(transitions, [true]);
-+    await stopOhosRun(service, listen);
-+    expect(transitions, [true, false]);
-+  });
-+
-+  test('OHOS refused start skips the time query', () async {
-+    when(service.ohosStart).thenAnswer((_) async => false);
-+    await expectLater(
-+      startOhosRun(service, listen),
-+      throwsA(isA<CoreMethodException>()),
-+    );
-+    verifyNever(service.ohosGetRunTime);
-+    expect(transitions, [true, false]);
-+  });
-+
-+  test('OHOS zero runtime rolls back listeners', () async {
-+    when(service.ohosStart).thenAnswer((_) async => true);
-+    when(service.ohosGetRunTime).thenAnswer((_) async => 0);
-+    await expectLater(
-+      startOhosRun(service, listen),
-+      throwsA(isA<CoreMethodException>()),
-+    );
-+    expect(transitions, [true, false]);
-+  });
-+
-+  test('OHOS transport error rolls back listeners', () async {
-+    when(service.ohosStart).thenThrow(StateError('not connected'));
-+    await expectLater(startOhosRun(service, listen), throwsStateError);
-+    expect(transitions, [true, false]);
-+  });
-+
-+  test('OHOS refused stop leaves listeners alone', () async {
-+    when(service.ohosStop).thenAnswer((_) async => false);
-+    await expectLater(
-+      stopOhosRun(service, listen),
-+      throwsA(isA<CoreMethodException>()),
-+    );
-+    expect(transitions, isEmpty);
-+  });
 +}

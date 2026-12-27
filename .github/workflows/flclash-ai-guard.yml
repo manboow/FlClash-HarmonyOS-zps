@@ -1,33 +1,21 @@
-name: FlClash OHOS 0.9.7 Fo zza personally
+name: FlClash HarmonyOS v0.97-zps-2
 on:
-  workflow_dispatch: null
+  workflow_dispatch:
   push:
-    paths:
-      - .github/workflows/flclash-ai-guard.yml
-      - patches/**
-    branches:
-      - main
+    branches: [candidate/v0.97-zps-2]
 permissions:
   contents: read
-  actions: read
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-zza
-  cancel-in-progress: false
 env:
+  FLUTTER_OHOS_COMMIT: 9b4e3db89ed77afbfe625e074e78b70e4c6d928e
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
   CARGO_BUILD_JOBS: '2'
   SDK_VERSION: 26.0.0.821
-  FLUTTER_OHOS_REPO: https://gitcode.com/CPF-Flutter/flutter_flutter.git
-  FLUTTER_OHOS_BRANCH: oh-3.50.0-preview
-  CA_BUNDLE: cacert-2026-09-25.pem
-  CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
 jobs:
   test:
-    if: "!startsWith(github.event.head_commit.message, 'app: ')"
-    name: 01 Concord group tests
+    name: 01 Concord and ArkTS regressions
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 110
     steps:
       - name: Reserve disk space on the disposable GitHub runner
         if: runner.environment == 'github-hosted'
@@ -35,38 +23,22 @@ jobs:
           df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
           df -h /
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          repository: Kepler16f/FlClash-ohos
-          ref: 178e263dd23200ca2ebd667a0f850e8867f6650f
-          submodules: recursive
           persist-credentials: false
-      - name: Read build inputs at the triggering commit
-        uses: actions/checkout@v4
+      - uses: ./.github/actions/prepare-ohos
+      - uses: actions/setup-node@v4
         with:
-          path: build-input
-          persist-credentials: false
-      - name: Apply the two versioned patches
+          node-version: 24
+      - name: Run production ArkTS against controlled dependencies
+        shell: bash
         run: |
-          test "$(git -C concord rev-parse HEAD)" = 75f4014f32e149732979cf167485820199263400
-          git apply --check build-input/patches/app.patch
-          git apply build-input/patches/app.patch
-          cp build-input/patches/ai-guard.patch .github/patches/
-      - name: Patch submodules for OpenHarmony
-        run: |
-          git -C concord apply ../.github/patches/concord_ohos.patch
-          git -C concord apply --check ../.github/patches/ai-guard.patch
-          git -C concord apply ../.github/patches/ai-guard.patch
-          git -C concord status -s
-          git -C plugins/prism_ui apply ../../.github/patches/prism_ui_ohos.patch
-          git -C plugins/prism_ui status -s
-      - name: Fetch CA certificates
-        run: |
-          bundle=concord/assets/ca-certificates.crt
-          mkdir -p "$(dirname "$bundle")"
-          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
-          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+          node -v
+          node --test-reporter=spec tools/test-arkts.cjs source | tee "$RUNNER_TEMP/v1.log"
+          grep -Eq 'pass 5$' "$RUNNER_TEMP/v1.log"
+          node --test-reporter=spec --test 'source/ohos/tests/*.test.cjs' | tee "$RUNNER_TEMP/v2.log"
+          grep -Eq 'pass 74$' "$RUNNER_TEMP/v2.log"
+          grep -Eq 'skipped 0$' "$RUNNER_TEMP/v2.log"
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -74,41 +46,23 @@ jobs:
       - name: Setup Rust toolchains
         run: |
           rustup show
-          rustup toolchain install 1.99.0 --profile minimal || true
+          rustup toolchain install 1.99.0 --profile minimal
           rustup toolchain install 1.100.0 --profile minimal
-          rustup target add aarch64-unknown-linux-ohos --toolchain 1.99.0 || true
+          rustup target add aarch64-unknown-linux-ohos --toolchain 1.99.0
           rustup target add aarch64-unknown-linux-ohos --toolchain 1.100.0
-          rustup target add aarch64-unknown-linux-ohos || true
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
         with:
           key: ohos-arm64-test-v4
           workspaces: |
-            concord
-            plugins/native/rust
+            source/concord
+            source/plugins/native/rust
           cache-directories: .dart_tool/hooks_runner
-      - name: Test guarded fallback and ordinary groups
-        working-directory: concord
-        id: groups
-        run: |
-          set -o pipefail
-          cargo test --locked -p concord-group 2>&1 | tee "$RUNNER_TEMP/group-test.log" || {
-            reason=$(grep -E 'error\[|^error:|panicked at|^test .*FAILED|^  (left|right):' "$RUNNER_TEMP/group-test.log" | head -5 | tr -cs 'a-zA-Z0-9. _-' '-' | cut -c1-180)
-            echo "reason=$reason" >> "$GITHUB_OUTPUT"
-            exit 1
-          }
-      - name: Save group test diagnostic
-        if: failure() && steps.groups.outcome == 'failure'
-        uses: actions/upload-artifact@v7
-        with:
-          name: group-test-${{ steps.groups.outputs.reason }}
-          path: ${{ runner.temp }}/group-test.log
-          retention-days: 2
+      - run: bash tools/test-concord.sh source/concord
   core:
-    if: "!startsWith(github.event.head_commit.message, 'app: ')"
     name: 02 Build ARM64 libraries
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 110
     steps:
       - name: Reserve disk space on the disposable GitHub runner
         if: runner.environment == 'github-hosted'
@@ -116,86 +70,32 @@ jobs:
           df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
           df -h /
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          repository: Kepler16f/FlClash-ohos
-          ref: 178e263dd23200ca2ebd667a0f850e8867f6650f
-          submodules: recursive
           persist-credentials: false
-      - name: Read build inputs at the triggering commit
-        uses: actions/checkout@v4
-        with:
-          path: build-input
-          persist-credentials: false
-      - name: Apply the two versioned patches
-        run: |
-          test "$(git -C concord rev-parse HEAD)" = 75f4014f32e149732979cf167485820199263400
-          git apply --check build-input/patches/app.patch
-          git apply build-input/patches/app.patch
-          cp build-input/patches/ai-guard.patch .github/patches/
-      - name: Patch submodules for OpenHarmony
-        run: |
-          git -C concord apply ../.github/patches/concord_ohos.patch
-          git -C concord apply --check ../.github/patches/ai-guard.patch
-          git -C concord apply ../.github/patches/ai-guard.patch
-          git -C concord status -s
-          git -C plugins/prism_ui apply ../../.github/patches/prism_ui_ohos.patch
-          git -C plugins/prism_ui status -s
-      - name: Fetch CA certificates
-        run: |
-          bundle=concord/assets/ca-certificates.crt
-          mkdir -p "$(dirname "$bundle")"
-          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
-          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+      - uses: ./.github/actions/prepare-ohos
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libgl1-mesa-dev libgtk-3-dev libsecret-1-dev pkg-config clang llvm-dev libclang-dev patch cmake ninja-build
-      - name: Setup OpenHarmony SDK
-        uses: ErBWs/setup-ohos@v2
-        with:
-          version: ${{ env.SDK_VERSION }}
-          cache: true
+      - uses: ./.github/actions/ohos-platform
       - name: Setup Rust toolchains
         run: |
           rustup show
-          rustup toolchain install 1.99.0 --profile minimal || true
+          rustup toolchain install 1.99.0 --profile minimal
           rustup toolchain install 1.100.0 --profile minimal
-          rustup target add aarch64-unknown-linux-ohos --toolchain 1.99.0 || true
+          rustup target add aarch64-unknown-linux-ohos --toolchain 1.99.0
           rustup target add aarch64-unknown-linux-ohos --toolchain 1.100.0
-          rustup target add aarch64-unknown-linux-ohos || true
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: ohos-arm64-arm-v4
+          key: ohos-arm64-cross-v4
           workspaces: |
-            concord
-            plugins/native/rust
+            source/concord
+            source/plugins/native/rust
           cache-directories: .dart_tool/hooks_runner
-      - name: Cache OpenHarmony Go toolchain
-        id: cache-ohos-go
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/ohos-go
-          key: ohos-go-v0.1.0
-      - name: Setup OpenHarmony Go toolchain
-        run: |
-          if [ ! -x "$RUNNER_TEMP/ohos-go/go/bin/go" ]; then
-            python3 -c 'import sys; assert sys.version_info >= (3, 12), "Python 3.12+ is required"'
-            git clone -b v0.1.0 --depth 1 https://github.com/DreamistW/go-ohos-port.git "$RUNNER_TEMP/go-ohos-port"
-            python3 "$RUNNER_TEMP/go-ohos-port/scripts/prepare-toolchain.py" "$RUNNER_TEMP/ohos-go"
-          fi
-          echo "GOROOT=$RUNNER_TEMP/ohos-go/go" >> "$GITHUB_ENV"
-          echo "GO=$RUNNER_TEMP/ohos-go/go/bin/go" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/ohos-go/go/bin" >> "$GITHUB_PATH"
-      - name: Verify OpenHarmony Go toolchain
-        run: |
-          go version
-          go env GOVERSION GOOS GOARCH GOROOT
-          go tool dist list | grep '^openharmony/arm64$'
       - name: Build Concord core for OpenHarmony (arm64)
-        working-directory: concord
+        working-directory: source/concord
         run: |
           LLVM_BIN="$OHOS_NDK_HOME/native/llvm/bin"
           CLANG="$LLVM_BIN/aarch64-unknown-linux-ohos-clang"
@@ -239,19 +139,15 @@ jobs:
       - name: Preserve the verified native libraries
         uses: actions/upload-artifact@v4
         with:
-          name: native-arm64
-          path: ohos/core/libs/arm64-v8a/*.so
+          name: native-arm64-${{ github.sha }}
+          path: source/ohos/core/libs/arm64-v8a/*.so
           if-no-files-found: error
           retention-days: 5
   flutter-tests:
-    name: 03 Flutter analysis and regression tests
+    name: 03 Flutter analysis and tests
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    needs: [test, core]
-    if: >-
-      always() && !cancelled() &&
-      ((needs.test.result == 'success' && needs.core.result == 'success') ||
-       (needs.test.result == 'skipped' && needs.core.result == 'skipped' && startsWith(github.event.head_commit.message, 'app: ')))
+    timeout-minutes: 110
+    needs: [core]
     steps:
       - name: Reserve disk space on the disposable GitHub runner
         if: runner.environment == 'github-hosted'
@@ -259,171 +155,55 @@ jobs:
           df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
           df -h /
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          repository: Kepler16f/FlClash-ohos
-          ref: 178e263dd23200ca2ebd667a0f850e8867f6650f
-          submodules: recursive
           persist-credentials: false
-      - name: Read build inputs at the triggering commit
-        uses: actions/checkout@v4
-        with:
-          path: build-input
-          persist-credentials: false
-      - name: Apply the two versioned patches
-        run: |
-          test "$(git -C concord rev-parse HEAD)" = 75f4014f32e149732979cf167485820199263400
-          git apply --check build-input/patches/app.patch
-          git apply build-input/patches/app.patch
-          cp build-input/patches/ai-guard.patch .github/patches/
-      - name: Patch submodules for OpenHarmony
-        run: |
-          git -C concord apply ../.github/patches/concord_ohos.patch
-          git -C concord apply --check ../.github/patches/ai-guard.patch
-          git -C concord apply ../.github/patches/ai-guard.patch
-          git -C concord status -s
-          git -C plugins/prism_ui apply ../../.github/patches/prism_ui_ohos.patch
-          git -C plugins/prism_ui status -s
-      - name: Fetch CA certificates
-        run: |
-          bundle=concord/assets/ca-certificates.crt
-          mkdir -p "$(dirname "$bundle")"
-          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
-          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+      - uses: ./.github/actions/prepare-ohos
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libgl1-mesa-dev libgtk-3-dev libsecret-1-dev pkg-config clang llvm-dev libclang-dev patch cmake ninja-build
-      - name: Setup OpenHarmony SDK
-        uses: ErBWs/setup-ohos@v2
-        with:
-          version: ${{ env.SDK_VERSION }}
-          cache: true
+      - uses: ./.github/actions/ohos-platform
       - name: Setup Rust toolchains
         run: |
           rustup show
-          rustup toolchain install 1.99.0 --profile minimal || true
+          rustup toolchain install 1.99.0 --profile minimal
           rustup toolchain install 1.100.0 --profile minimal
-          rustup target add aarch64-unknown-linux-ohos --toolchain 1.99.0 || true
+          rustup target add aarch64-unknown-linux-ohos --toolchain 1.99.0
           rustup target add aarch64-unknown-linux-ohos --toolchain 1.100.0
-          rustup target add aarch64-unknown-linux-ohos || true
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: ohos-arm64-flutter-v4
+          key: ohos-arm64-cross-v4
           workspaces: |
-            concord
-            plugins/native/rust
+            source/concord
+            source/plugins/native/rust
           cache-directories: .dart_tool/hooks_runner
-      - name: Cache OpenHarmony Go toolchain
-        id: cache-ohos-go
-        uses: actions/cache@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: ${{ runner.temp }}/ohos-go
-          key: ohos-go-v0.1.0
-      - name: Setup OpenHarmony Go toolchain
-        run: |
-          if [ ! -x "$RUNNER_TEMP/ohos-go/go/bin/go" ]; then
-            python3 -c 'import sys; assert sys.version_info >= (3, 12), "Python 3.12+ is required"'
-            git clone -b v0.1.0 --depth 1 https://github.com/DreamistW/go-ohos-port.git "$RUNNER_TEMP/go-ohos-port"
-            python3 "$RUNNER_TEMP/go-ohos-port/scripts/prepare-toolchain.py" "$RUNNER_TEMP/ohos-go"
-          fi
-          echo "GOROOT=$RUNNER_TEMP/ohos-go/go" >> "$GITHUB_ENV"
-          echo "GO=$RUNNER_TEMP/ohos-go/go/bin/go" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/ohos-go/go/bin" >> "$GITHUB_PATH"
-      - name: Verify OpenHarmony Go toolchain
-        run: |
-          go version
-          go env GOVERSION GOOS GOARCH GOROOT
-          go tool dist list | grep '^openharmony/arm64$'
-      - name: Verify unchanged native sources for application-only rebuild
-        if: needs.core.result == 'skipped'
-        run: |
-          echo "5e1774b2d3c1dbcdad85e02eb789321523e617e0d720c120178cb428f319ff29  build-input/patches/ai-guard.patch" | sha256sum -c -
-      - name: Restore tested ARM64 libraries
-        if: needs.core.result == 'skipped'
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 51577331179
-          name: native-arm64
-          path: ohos/core/libs/arm64-v8a
-      - name: Restore native libraries from this run
-        if: needs.core.result == 'success'
-        uses: actions/download-artifact@v4
-        with:
-          name: native-arm64
-          path: ohos/core/libs/arm64-v8a
-      - name: Cache Flutter-ohos SDK
-        uses: actions/cache@v4
-        with:
-          path: |
-            ${{ runner.temp }}/flutter_ohos
-            ~/.pub-cache
-          key: flutter-ohos-${{ env.FLUTTER_OHOS_BRANCH }}-v2-${{ hashFiles('pubspec.yaml') }}
-          restore-keys: |
-            flutter-ohos-${{ env.FLUTTER_OHOS_BRANCH }}-v2-
-      - name: Clone and patch Flutter-ohos SDK (oh-3.50.0-preview)
-        run: |
-          FLUTTER_OHOS_DIR="$RUNNER_TEMP/flutter_ohos"
-          if [ ! -d "$FLUTTER_OHOS_DIR/.git" ]; then
-            git clone --branch "$FLUTTER_OHOS_BRANCH" --depth 1 "$FLUTTER_OHOS_REPO" "$FLUTTER_OHOS_DIR"
-          fi
-          cd "$FLUTTER_OHOS_DIR"
-          git config --global --add safe.directory "$FLUTTER_OHOS_DIR"
-          if ! git show-ref --verify --quiet refs/tags/3.50.0; then
-            git tag 3.50.0 HEAD
-          fi
-          python3 "$GITHUB_WORKSPACE/.github/patch_flutter_ohos.py" "$FLUTTER_OHOS_DIR"
-          echo "$FLUTTER_OHOS_DIR/bin" >> "$GITHUB_PATH"
-          echo "FLUTTER_ROOT=$FLUTTER_OHOS_DIR" >> "$GITHUB_ENV"
-        timeout-minutes: 20
+          name: native-arm64-${{ github.sha }}
+          path: source/ohos/core/libs/arm64-v8a
+      - uses: ./.github/actions/ohos-flutter
       - name: Configure npm and ohpm registries
         run: |
           echo "registry=https://repo.huaweicloud.com/repository/npm/" > ~/.npmrc
           echo "@ohos:registry=https://repo.harmonyos.com/npm/" >> ~/.npmrc
-      - name: Verify Flutter-ohos
-        run: |
-          flutter --version
-          dart --version
-          flutter doctor -v || true
-      - name: Get Flutter dependencies
-        run: |
-          for attempt in 1 2 3 4 5; do
-            if flutter pub get; then
-              echo "flutter pub get succeeded on attempt $attempt"
-              exit 0
-            fi
-            echo "::warning::flutter pub get failed on attempt $attempt, retrying in 20s..."
-            sleep 20
-          done
-          echo "::error::flutter pub get failed after 5 attempts"
-          exit 1
-      - name: Analyze and run Flutter unit tests
-        run: |
-          flutter analyze --no-fatal-infos
-          cp pubspec.yaml pubspec.yaml.bak
-          trap 'mv pubspec.yaml.bak pubspec.yaml' EXIT
-          yq -i '.hooks.user_defines.setup.build_assets = false' pubspec.yaml
-          flutter test --reporter expanded test/lint/length_ratchet_test.dart test/providers/setup_ohos_test.dart test/common/release_version_test.dart
-          flutter test --reporter expanded --dart-define=FLCLASH_PERSONAL=true test/widgets/personal_build_test.dart
-          flutter test --reporter expanded test/pages/home_test.dart --plain-name 'pending profile save blocks reentry and back'
-      - name: Run full Flutter suite
-        run: |
-          cp pubspec.yaml pubspec.yaml.bak
-          trap 'mv pubspec.yaml.bak pubspec.yaml' EXIT
-          yq -i '.hooks.user_defines.setup.build_assets = false' pubspec.yaml
-          flutter test --reporter expanded
+      - name: Resolve and verify V1 dependencies
+        working-directory: source
+        run: bash ../tools/pub.sh
+      - name: Analyze, run targeted regressions and full suite
+        working-directory: source
+        run: bash ../tools/flutter-gates.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lock-${{ github.sha }}
+          path: source/pubspec.lock
+          if-no-files-found: error
   hap:
     name: 04 Package and verify unsigned HAP
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    needs: [test, core]
-    if: >-
-      always() && !cancelled() &&
-      ((needs.test.result == 'success' && needs.core.result == 'success') ||
-       (needs.test.result == 'skipped' && needs.core.result == 'skipped' && startsWith(github.event.head_commit.message, 'app: ')))
+    timeout-minutes: 110
+    needs: [test, core, flutter-tests]
     steps:
       - name: Reserve disk space on the disposable GitHub runner
         if: runner.environment == 'github-hosted'
@@ -431,148 +211,56 @@ jobs:
           df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
           df -h /
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          repository: Kepler16f/FlClash-ohos
-          ref: 178e263dd23200ca2ebd667a0f850e8867f6650f
-          submodules: recursive
           persist-credentials: false
-      - name: Read build inputs at the triggering commit
-        uses: actions/checkout@v4
-        with:
-          path: build-input
-          persist-credentials: false
-      - name: Apply the two versioned patches
+      - uses: ./.github/actions/prepare-ohos
+      - name: Archive applied source before build outputs
         run: |
-          test "$(git -C concord rev-parse HEAD)" = 75f4014f32e149732979cf167485820199263400
-          git apply --check build-input/patches/app.patch
-          git apply build-input/patches/app.patch
-          cp build-input/patches/ai-guard.patch .github/patches/
-      - name: Patch submodules for OpenHarmony
-        run: |
-          git -C concord apply ../.github/patches/concord_ohos.patch
-          git -C concord apply --check ../.github/patches/ai-guard.patch
-          git -C concord apply ../.github/patches/ai-guard.patch
-          git -C concord status -s
-          git -C plugins/prism_ui apply ../../.github/patches/prism_ui_ohos.patch
-          git -C plugins/prism_ui status -s
-      - name: Fetch CA certificates
-        run: |
-          bundle=concord/assets/ca-certificates.crt
-          mkdir -p "$(dirname "$bundle")"
-          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
-          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+          test -s source/LICENSE
+          test -s source/concord/Cargo.toml
+          test -s source/plugins/prism_ui/pubspec.yaml
+          mkdir dist
+          tar --exclude=.git -czf dist/FlClash-v0.97-zps-2-source.tar.gz source patches tools version/v0.97-zps-2 .github README.md LICENSE
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libgl1-mesa-dev libgtk-3-dev libsecret-1-dev pkg-config clang llvm-dev libclang-dev patch cmake ninja-build
-      - name: Setup OpenHarmony SDK
-        uses: ErBWs/setup-ohos@v2
-        with:
-          version: ${{ env.SDK_VERSION }}
-          cache: true
+      - uses: ./.github/actions/ohos-platform
       - name: Setup Rust toolchains
         run: |
           rustup show
-          rustup toolchain install 1.99.0 --profile minimal || true
+          rustup toolchain install 1.99.0 --profile minimal
           rustup toolchain install 1.100.0 --profile minimal
-          rustup target add aarch64-unknown-linux-ohos --toolchain 1.99.0 || true
+          rustup target add aarch64-unknown-linux-ohos --toolchain 1.99.0
           rustup target add aarch64-unknown-linux-ohos --toolchain 1.100.0
-          rustup target add aarch64-unknown-linux-ohos || true
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: ohos-arm64-flutter-v4
+          key: ohos-arm64-cross-v4
           workspaces: |
-            concord
-            plugins/native/rust
+            source/concord
+            source/plugins/native/rust
           cache-directories: .dart_tool/hooks_runner
-      - name: Cache OpenHarmony Go toolchain
-        id: cache-ohos-go
-        uses: actions/cache@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: ${{ runner.temp }}/ohos-go
-          key: ohos-go-v0.1.0
-      - name: Setup OpenHarmony Go toolchain
-        run: |
-          if [ ! -x "$RUNNER_TEMP/ohos-go/go/bin/go" ]; then
-            python3 -c 'import sys; assert sys.version_info >= (3, 12), "Python 3.12+ is required"'
-            git clone -b v0.1.0 --depth 1 https://github.com/DreamistW/go-ohos-port.git "$RUNNER_TEMP/go-ohos-port"
-            python3 "$RUNNER_TEMP/go-ohos-port/scripts/prepare-toolchain.py" "$RUNNER_TEMP/ohos-go"
-          fi
-          echo "GOROOT=$RUNNER_TEMP/ohos-go/go" >> "$GITHUB_ENV"
-          echo "GO=$RUNNER_TEMP/ohos-go/go/bin/go" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/ohos-go/go/bin" >> "$GITHUB_PATH"
-      - name: Verify OpenHarmony Go toolchain
-        run: |
-          go version
-          go env GOVERSION GOOS GOARCH GOROOT
-          go tool dist list | grep '^openharmony/arm64$'
-      - name: Verify unchanged native sources for application-only rebuild
-        if: needs.core.result == 'skipped'
-        run: |
-          echo "5e1774b2d3c1dbcdad85e02eb789321523e617e0d720c120178cb428f319ff29  build-input/patches/ai-guard.patch" | sha256sum -c -
-      - name: Restore tested ARM64 libraries
-        if: needs.core.result == 'skipped'
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 51577331179
-          name: native-arm64
-          path: ohos/core/libs/arm64-v8a
-      - name: Restore native libraries from this run
-        if: needs.core.result == 'success'
-        uses: actions/download-artifact@v4
-        with:
-          name: native-arm64
-          path: ohos/core/libs/arm64-v8a
-      - name: Cache Flutter-ohos SDK
-        uses: actions/cache@v4
-        with:
-          path: |
-            ${{ runner.temp }}/flutter_ohos
-            ~/.pub-cache
-          key: flutter-ohos-${{ env.FLUTTER_OHOS_BRANCH }}-v2-${{ hashFiles('pubspec.yaml') }}
-          restore-keys: |
-            flutter-ohos-${{ env.FLUTTER_OHOS_BRANCH }}-v2-
-      - name: Clone and patch Flutter-ohos SDK (oh-3.50.0-preview)
-        run: |
-          FLUTTER_OHOS_DIR="$RUNNER_TEMP/flutter_ohos"
-          if [ ! -d "$FLUTTER_OHOS_DIR/.git" ]; then
-            git clone --branch "$FLUTTER_OHOS_BRANCH" --depth 1 "$FLUTTER_OHOS_REPO" "$FLUTTER_OHOS_DIR"
-          fi
-          cd "$FLUTTER_OHOS_DIR"
-          git config --global --add safe.directory "$FLUTTER_OHOS_DIR"
-          if ! git show-ref --verify --quiet refs/tags/3.50.0; then
-            git tag 3.50.0 HEAD
-          fi
-          python3 "$GITHUB_WORKSPACE/.github/patch_flutter_ohos.py" "$FLUTTER_OHOS_DIR"
-          echo "$FLUTTER_OHOS_DIR/bin" >> "$GITHUB_PATH"
-          echo "FLUTTER_ROOT=$FLUTTER_OHOS_DIR" >> "$GITHUB_ENV"
-        timeout-minutes: 20
+          name: native-arm64-${{ github.sha }}
+          path: source/ohos/core/libs/arm64-v8a
+      - uses: ./.github/actions/ohos-flutter
       - name: Configure npm and ohpm registries
         run: |
           echo "registry=https://repo.huaweicloud.com/repository/npm/" > ~/.npmrc
           echo "@ohos:registry=https://repo.harmonyos.com/npm/" >> ~/.npmrc
-      - name: Verify Flutter-ohos
-        run: |
-          flutter --version
-          dart --version
-          flutter doctor -v || true
-      - name: Get Flutter dependencies
-        run: |
-          for attempt in 1 2 3 4 5; do
-            if flutter pub get; then
-              echo "flutter pub get succeeded on attempt $attempt"
-              exit 0
-            fi
-            echo "::warning::flutter pub get failed on attempt $attempt, retrying in 20s..."
-            sleep 20
-          done
-          echo "::error::flutter pub get failed after 5 attempts"
-          exit 1
+      - name: Resolve and verify V1 dependencies
+        working-directory: source
+        run: bash ../tools/pub.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: lock-${{ github.sha }}
+          path: tested
+      - run: cmp tested/pubspec.lock source/pubspec.lock
       - name: Compress bundled geo assets for HAP size reduction
+        working-directory: source
         run: |
           for f in assets/data/ASN.mmdb assets/data/GEOIP.dat assets/data/GEOIP.metadb assets/data/GEOSITE.dat; do
             if [ -f "$f" ]; then
@@ -582,6 +270,7 @@ jobs:
           done
           ls -lh assets/data/
       - name: Build HarmonyOS NEXT HAP (ohos-arm64)
+        working-directory: source
         run: |
           VERSION=$(grep -m1 '^version:' pubspec.yaml | sed -E 's/^version:[[:space:]]*//; s/\+.*$//')
           BUILD_NAME=$(python3 -c 'import json; print(json.load(open("ohos/AppScope/app.json5"))["app"]["versionName"])')
@@ -618,29 +307,21 @@ jobs:
               print("HAP:", app["bundleName"], app["versionName"], app["versionCode"])
               assert app["bundleName"] == "com.follow.clashzza"
               assert app["versionName"] == "0.9.7"
-              assert app["versionCode"] == 2026122201
+              assert app["versionCode"] == 2026122702
               assert b"com.follow.clashzza" in z.read("ets/widgets.abc")
               assert b"Fo zza personally" in z.read("libs/arm64-v8a/libapp.so")
           PY
-          mkdir -p dist
-          HAP_NAME="FlClash-${BUILD_NAME} Fo zza personally-ohos-AI-Guard-arm64-unsigned.hap"
-          CHECKSUMS_NAME="FlClash-${VERSION}-SHA256SUMS"
-          cp "$HAP" "dist/$HAP_NAME"
-          python3 .github/ohos_tsnet.py verify "dist/$HAP_NAME"
-          (cd dist && sha256sum "$HAP_NAME" > SHA256SUMS && cp SHA256SUMS "$CHECKSUMS_NAME")
-          cat dist/SHA256SUMS
-          TAG="${GITHUB_REF_NAME}"
-          sed -e "s|TAG|${TAG}|g" -e "s|VERSION|${VERSION}|g" .github/release_template.md > dist/release.md
-          echo "HAP_NAME=$HAP_NAME" >> "$GITHUB_ENV"
-          echo "CHECKSUMS_NAME=$CHECKSUMS_NAME" >> "$GITHUB_ENV"
-          ls -lh dist/
-        timeout-minutes: 50
-      - name: Upload HAP artifact
-        uses: actions/upload-artifact@v4
+          output=../dist/FlClash-v0.97-zps-2-arm64-unsigned.hap
+          cp "$HAP" "$output"
+          python3 .github/ohos_tsnet.py verify "$output"
+          cd ../dist
+          echo "$GITHUB_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT" > candidate.txt
+          sha256sum *.hap *.tar.gz candidate.txt > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
         with:
-          name: FlClash-AI-Guard-zza-unsigned
-          path: |
-            dist/*.hap
-            dist/SHA256SUMS
+          name: FlClash-v0.97-zps-2-candidate-${{ github.sha }}
+          path: dist/
           retention-days: 30
           if-no-files-found: error
